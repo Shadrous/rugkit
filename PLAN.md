@@ -272,7 +272,19 @@ Order: vertical slice first. Prove that the "slick" feel works on a few widgets 
   - **`finance` frame times, and a doubt about `FrameStats`.** With shared passes `FrameStats` reports higher GPU times for `finance` (worst 3.7–6.6 → 5.7–7.6 ms, in either run order). Timed from the start of the frame until the GPU has finished, the frames are not slower: in two builds that differ only in this change, window averages were 6.4–10.4 → 5.8–9.6 ms and the worst frames 8.6–11.1 → 8.6–10.1 ms. A windowless test paced at 60 Hz agrees (median 6.3 → 5.0–5.3 ms, 38% fewer CPU instructions). The GPU timer therefore seems to under-report: its old readings nearly equal the CPU time, probably because nothing makes its end timestamp wait for the render. The GPU times recorded elsewhere in this file come from that timer and need re-checking once it's fixed.
   - **The release costs CPU.** In a same-sitting comparison a tick took 17.5 M instructions with it and 13.2 M before, about 0.1 point of CPU, for about 20 MB less. Shared compute passes win back about half (15.1 M). Keeping small pooled buffers didn't reduce that. CPU percentages also vary between sittings (0.6–1.3% for near-identical builds), as macOS picks cores and clock speeds; instruction counts repeat within a few percent.
   - **The floor.** A bare wgpu window that only clears and presents once a second uses 0.48% CPU (5.6 M instructions). rugkit's 0.5 points on top are split between layout and painting, vello and wgpu encoding, and Metal's queues. While ticking, two 13 MB drawables are the largest GPU share. During a burst a third one and the scratch buffers come on top, so a window passes 100 MB for that time (see the peaks).
-  - **Options for the owner, not done:** redraw only what changed (the one lever that could bring ticking well under 1%, but large: vello has no partial redraw); keep scratch while ticking (0.1 point less CPU, about 15–20 MB more).
+  - **Options for the owner, not done:** keep scratch while ticking (0.1 point less CPU, about 15–20 MB more).
+  - **Partial redraw, tried and stopped** (2026-12-20). A prototype drew only the damaged area (the 1000×88 pt player bar) into a small texture and copied it into a kept render target. Drawing less saves almost nothing, because vello's CPU cost per render is about 3 M instructions whatever the area. Instructions per tick of the `music_library` screen:
+
+    | Variant | Windowless | Real window | Footprint between ticks (window) |
+    |---|---|---|---|
+    | Today: free target and scratch after a lone frame | 11.5 M | 15.0 M | 77 MB |
+    | Keep the target, redraw everything | 7.2 M | 11.5 M | 98–99 MB (106–113 after a burst) |
+    | Keep the target, redraw the damaged area | 6.6 M | not measured | not measured |
+    | Keep target and scratch, redraw everything | 4.1 M | 9.2 M | 98–99 MB |
+    | Keep target and the area's small scratch, redraw the area | 4.2–4.3 M | not measured | not measured |
+
+    The prototype still painted the whole tree; skipping that could save at most another 1.1 M. Nearly all of the gain comes from not allocating the 15 MB target for every tick, and keeping it costs more memory than the 100 MB target leaves. Marking it purgeable doesn't help: macOS still counts it. GPU time and energy weren't measured.
+  - **Untried alternative:** draw lone frames straight into the window's drawable, with no target. Metal allows it, but vello's output shader must write BGRA and an overflowed frame must be redrawn before it's presented. A windowless estimate gives 6.8–7.4 M instructions instead of 11.5 M, at no extra memory.
   - **For other apps:** `TextStyle` has a new public field, so code that builds it as a struct literal must set it. `ImageData` equality now means the same size and pixels, and its `Debug` prints only the size. The first frame after a lone frame or an idle spell waits for the GPU once (a checked render).
 
 ## Open questions
