@@ -73,6 +73,8 @@ pub struct A11yNode {
     pub children: Vec<A11yId>,
     /// Whether this node can receive keyboard focus.
     pub focusable: bool,
+    /// Whether this editable text field accepts line breaks.
+    pub multiline: bool,
     /// Whether this node is disabled.
     pub disabled: bool,
 }
@@ -91,6 +93,7 @@ impl A11yNode {
             bounds,
             children: Vec::new(),
             focusable: false,
+            multiline: false,
             disabled: false,
         }
     }
@@ -148,6 +151,7 @@ fn node_to_accesskit(n: &A11yNode, scale: f64) -> accesskit::Node {
         Role::Group => accesskit::Role::GenericContainer,
         Role::Label => accesskit::Role::Label,
         Role::Button => accesskit::Role::Button,
+        Role::TextInput if n.multiline => accesskit::Role::MultilineTextInput,
         Role::TextInput => accesskit::Role::TextInput,
         Role::Checkbox => accesskit::Role::CheckBox,
         Role::Switch => accesskit::Role::Switch,
@@ -204,6 +208,9 @@ fn node_to_accesskit(n: &A11yNode, scale: f64) -> accesskit::Node {
     }
     if n.disabled {
         node.set_disabled();
+    }
+    if n.role == Role::Dialog {
+        node.set_modal();
     }
     match n.role {
         Role::Button

@@ -6,11 +6,11 @@ use std::rc::Rc;
 use rugkit_layout::{Align, Axis, Insets, Justify, LayoutStyle, Length};
 use rugkit_reactive::{Signal, signal};
 use rugkit_render::{Color, FontWeight, Painter, Path, Point, Rect, TextStyle, Vec2};
-use rugkit_shell::{Key, Role};
+use rugkit_shell::{Key, PointerButton, Role};
 
 use crate::common::{Common, common_modifiers};
 use crate::prop::{IntoProp, Prop};
-use crate::tree::{Content, Interaction, Node, NodeId};
+use crate::tree::{Content, Interaction, Node, NodeId, PointerKind};
 use crate::view::{AnyView, BuildCx, View};
 use crate::widgets::{button, column, row, text};
 
@@ -836,12 +836,90 @@ impl<V: View> View for Scroll<V> {
 
 type RowRenderer = Rc<dyn Fn(&mut Painter<'_>, usize, Rect)>;
 
+/// A shared handle to a scrollable list's position, for reading or driving it from code
+/// (scroll to top, follow a playing track, autoscroll). Pass it to
+/// [`VirtualList::scroll_position`]. Clones share the same position.
+///
+/// ```
+/// use rugkit_widgets::ListScroll;
+///
+/// let pos = ListScroll::new();
+/// pos.set_offset(240.0);
+/// assert_eq!(pos.offset(), 240.0); // Not clamped until the list has been laid out.
+/// ```
+#[derive(Clone)]
+pub struct ListScroll {
+    offset: Signal<f64>,
+    max: Rc<std::cell::Cell<Option<f64>>>,
+}
+
+impl std::fmt::Debug for ListScroll {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListScroll")
+            .field("offset", &self.offset.get_untracked())
+            .field("max", &self.max.get())
+            .finish()
+    }
+}
+
+impl Default for ListScroll {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ListScroll {
+    /// A position at the top.
+    pub fn new() -> Self {
+        Self {
+            offset: signal(0.0),
+            max: Rc::new(std::cell::Cell::new(None)),
+        }
+    }
+
+    /// The scroll offset in logical pixels from the top (reactive: reading it in a binding
+    /// subscribes to it).
+    pub fn offset(&self) -> f64 {
+        self.offset.get()
+    }
+
+    /// Scrolls to `offset` logical pixels from the top, clamped to the scrollable range once
+    /// the list has been drawn.
+    pub fn set_offset(&self, offset: f64) {
+        let max = self.max.get().unwrap_or(f64::INFINITY);
+        self.offset.set(offset.clamp(0.0, max.max(0.0)));
+    }
+
+    /// The largest offset: content height minus viewport height. `None` until the list
+    /// has been drawn once.
+    pub fn max_offset(&self) -> Option<f64> {
+        self.max.get()
+    }
+
+    /// Scrolls to `fraction` (`0.0` top to `1.0` bottom) of the scrollable range.
+    pub fn scroll_to_fraction(&self, fraction: f64) {
+        let max = self.max.get().unwrap_or(0.0);
+        self.set_offset(max * fraction.clamp(0.0, 1.0));
+    }
+
+    fn scroll_by(&self, delta: f64) {
+        let current = self.offset.get_untracked();
+        self.set_offset(current + delta);
+    }
+}
+
 /// A virtualised list that renders only visible rows (smooth at 100k+ items).
 /// Created with [`virtual_list`].
+///
+/// Rows aren't widgets: `render_row` paints each visible row straight into the frame, so a
+/// list costs the same whether it has a hundred rows or a million.
 pub struct VirtualList {
     count: Prop<usize>,
     item_height: f64,
     render_row: RowRenderer,
+    scroll: Option<ListScroll>,
+    hover_background: Option<Prop<Color>>,
+    on_row_click: Option<Rc<dyn Fn(usize)>>,
     common: Common,
 }
 
@@ -865,7 +943,44 @@ pub fn virtual_list(
         count: count.into_prop(),
         item_height: item_height.max(1.0),
         render_row: Rc::new(render_row),
+        scroll: None,
+        hover_background: None,
+        on_row_click: None,
         common: Common::default(),
+    }
+}
+
+impl VirtualList {
+    /// Shares the scroll position with `scroll`, so code can read or set it.
+    pub fn scroll_position(mut self, scroll: ListScroll) -> Self {
+        self.scroll = Some(scroll);
+        self
+    }
+
+    /// Fills the row under the pointer with `color` (static or reactive) before
+    /// `render_row` draws it. The highlight follows the pointer as the list scrolls.
+    pub fn hover_background(mut self, color: impl IntoProp<Color>) -> Self {
+        self.hover_background = Some(color.into_prop());
+        self
+    }
+
+    /// Calls `f(index)` when the primary button is pressed and released on the same row.
+    ///
+    /// Rows aren't widgets, so this is how a list reacts to a row being chosen. The index is
+    /// the row under the pointer at release, after scrolling; clicks below the last row are
+    /// ignored.
+    ///
+    /// ```no_run
+    /// use rugkit_reactive::signal;
+    /// use rugkit_widgets::virtual_list;
+    ///
+    /// let chosen = signal(None::<usize>);
+    /// let list = virtual_list(500, 40.0, |_painter, _index, _rect| {})
+    ///     .on_row_click(move |index| chosen.set(Some(index)));
+    /// ```
+    pub fn on_row_click(mut self, f: impl Fn(usize) + 'static) -> Self {
+        self.on_row_click = Some(Rc::new(f));
+        self
     }
 }
 
@@ -875,10 +990,16 @@ impl View for VirtualList {
     fn build(self, cx: &mut BuildCx) -> NodeId {
         let get_theme = cx.theme_getter();
         let count_sig = signal(0usize);
-        let scroll_offset = signal(0.0f64);
+        let scroll = self.scroll.unwrap_or_default();
+        let scroll_offset = scroll.offset;
         let item_h = self.item_height;
         let render_row = self.render_row;
+        let pointer: Rc<std::cell::Cell<Option<Point>>> = Rc::new(std::cell::Cell::new(None));
+        let hover_color = Rc::new(std::cell::Cell::new(Color::TRANSPARENT));
 
+        let paint_scroll = scroll.clone();
+        let paint_pointer = pointer.clone();
+        let paint_hover = hover_color.clone();
         let id = cx.node(
             LayoutStyle {
                 width: Length::Px(320.0),
@@ -889,15 +1010,25 @@ impl View for VirtualList {
                 let total = count_sig.get_untracked();
                 let total_h = (total as f64) * item_h;
                 let max_scroll = (total_h - rect.height()).max(0.0);
+                paint_scroll.max.set(Some(max_scroll));
                 let y_off = scroll_offset.get_untracked().clamp(0.0, max_scroll);
                 let first = (y_off / item_h).floor() as usize;
                 let visible = (rect.height() / item_h).ceil() as usize + 1;
                 let last = (first + visible).min(total);
+                let hovered = paint_pointer.get().and_then(|pt| {
+                    let inside =
+                        pt.x >= rect.x0 && pt.x < rect.x1 && pt.y >= rect.y0 && pt.y < rect.y1;
+                    inside.then(|| ((pt.y - rect.y0 + y_off) / item_h).floor() as usize)
+                });
+                let hover = paint_hover.get();
 
                 p.with_clip(rect, 12.0, |p| {
                     for i in first..last {
                         let row_y = rect.y0 + (i as f64) * item_h - y_off;
                         let row_rect = Rect::from_xywh(rect.x0, row_y, rect.width(), item_h);
+                        if hovered == Some(i) && hover.a > 0.0 {
+                            p.fill_rect(row_rect, 0.0, hover);
+                        }
                         render_row(p, i, row_rect);
                     }
                     if max_scroll > 1.0 && rect.height() > 36.0 {
@@ -924,6 +1055,23 @@ impl View for VirtualList {
             Prop::Dynamic(Rc::new(move || scroll_offset.get())),
             |_, _, _| {},
         );
+        if let Some(color) = self.hover_background {
+            cx.bind(id, color, move |_, _, c| hover_color.set(c));
+        }
+        let key_scroll = scroll.clone();
+        let click_scroll = scroll.clone();
+        let wheel_scroll = scroll;
+        let on_row_click = self.on_row_click;
+        // The row a primary press landed on; a click needs the release on the same row.
+        let pressed_row: Rc<std::cell::Cell<Option<usize>>> = Rc::new(std::cell::Cell::new(None));
+        let row_at = move |pos: Point, rect: Rect| -> Option<usize> {
+            let total = count_sig.get_untracked();
+            let max_scroll = click_scroll.max.get().unwrap_or(0.0);
+            let y_off = click_scroll.offset.get_untracked().clamp(0.0, max_scroll);
+            let inside = pos.x >= rect.x0 && pos.x < rect.x1 && pos.y >= rect.y0 && pos.y < rect.y1;
+            let index = ((pos.y - rect.y0 + y_off) / item_h).floor();
+            (inside && index >= 0.0 && (index as usize) < total).then_some(index as usize)
+        };
         cx.with_tree(|t| {
             let n = &mut t.nodes[id];
             n.role = Some(Role::List);
@@ -935,21 +1083,41 @@ impl View for VirtualList {
                 focusable: true,
                 on_click: None,
                 on_drag: None,
-                on_pointer: None,
+                on_pointer: Some(Rc::new(move |kind, pos, rect, _| match kind {
+                    PointerKind::Leave | PointerKind::Cancel => {
+                        pointer.set(None);
+                        pressed_row.set(None);
+                    }
+                    PointerKind::Down(PointerButton::Primary) => {
+                        pointer.set(Some(pos));
+                        pressed_row.set(row_at(pos, rect));
+                    }
+                    PointerKind::Up(PointerButton::Primary, inside) => {
+                        pointer.set(Some(pos));
+                        let down = pressed_row.take();
+                        if inside
+                            && let Some(f) = &on_row_click
+                            && let Some(row) = row_at(pos, rect)
+                            && down == Some(row)
+                        {
+                            f(row);
+                        }
+                    }
+                    _ => pointer.set(Some(pos)),
+                })),
                 on_key: Some(Rc::new(move |key, _| match key {
                     Key::ArrowDown => {
-                        scroll_offset.update(|y| *y = (*y + item_h).max(0.0));
+                        key_scroll.scroll_by(item_h);
                         true
                     }
                     Key::ArrowUp => {
-                        scroll_offset.update(|y| *y = (*y - item_h).max(0.0));
+                        key_scroll.scroll_by(-item_h);
                         true
                     }
                     _ => false,
                 })),
                 on_scroll: Some(Rc::new(move |delta: Vec2| {
-                    let max = ((count_sig.get_untracked() as f64) * item_h).max(0.0);
-                    scroll_offset.update(|y| *y = (*y - delta.y).clamp(0.0, max));
+                    wheel_scroll.scroll_by(-delta.y);
                 })),
             });
         });
@@ -1076,7 +1244,7 @@ impl View for Tabs {
 
 // ---- Modal ------------------------------------------------------------------------------
 
-/// A centred modal dialog with a dimmed backdrop. Created with [`modal`].
+/// A centred modal dialog that isolates focus and input behind a dimmed backdrop. Created with [`modal`].
 pub struct Modal<V> {
     open: Signal<bool>,
     content: V,
@@ -1090,6 +1258,9 @@ impl<V> std::fmt::Debug for Modal<V> {
 }
 
 /// Creates a [`Modal`] overlay shown when `open` is `true` (place inside a `zstack` over the page).
+///
+/// Opening moves focus into the dialog and confines keyboard navigation and accessibility to
+/// its contents. Escape or a backdrop click closes it and restores the previous focus if available.
 pub fn modal<V: View>(open: Signal<bool>, content: V) -> Modal<V> {
     Modal {
         open,
@@ -1134,7 +1305,9 @@ impl<V: View> View for Modal<V> {
         );
         cx.set_children(backdrop_id, vec![card_id]);
         cx.with_tree(|t| {
+            t.has_modal = true;
             let n = &mut t.nodes[backdrop_id];
+            n.modal_backdrop = true;
             n.visual.background.snap(Color::rgba(0.0, 0.0, 0.0, 0.45));
             n.interaction = Some(Interaction {
                 hovered,
@@ -1163,6 +1336,9 @@ impl<V: View> View for Modal<V> {
             },
         );
         self.common.apply(cx, backdrop_id);
+        cx.with_tree(|t| {
+            t.nodes[card_id].a11y_label = t.nodes[backdrop_id].a11y_label.take();
+        });
         backdrop_id
     }
 }

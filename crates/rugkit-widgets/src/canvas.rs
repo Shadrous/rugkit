@@ -208,20 +208,18 @@ impl View for CanvasView {
                                     d(local, btn);
                                 }
                             }
-                            PointerKind::Up(btn) => {
+                            PointerKind::Up(btn, inside) => {
                                 if let Some(u) = &on_up {
                                     u(local, btn);
                                 }
                                 if btn == PointerButton::Primary
+                                    && inside
                                     && let Some(c) = &on_click
-                                    && pt.x >= rect.x0
-                                    && pt.x <= rect.x1
-                                    && pt.y >= rect.y0
-                                    && pt.y <= rect.y1
                                 {
                                     c(local);
                                 }
                             }
+                            PointerKind::Cancel => {}
                         }
                     })),
                     on_key: None,

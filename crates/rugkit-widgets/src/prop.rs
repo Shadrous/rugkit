@@ -22,6 +22,15 @@ impl<T> std::fmt::Debug for Prop<T> {
     }
 }
 
+impl<T: Clone> Clone for Prop<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Static(v) => Self::Static(v.clone()),
+            Self::Dynamic(f) => Self::Dynamic(f.clone()),
+        }
+    }
+}
+
 /// Converts plain values and closures into a [`Prop`], so every widget setter accepts either:
 ///
 /// ```

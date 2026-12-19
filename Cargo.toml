@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Patched third-party crates (see vendor/README.md); not workspace members.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,7 +20,9 @@ rugkit-reactive = { path = "crates/rugkit-reactive", version = "0.1.0" }
 rugkit-layout = { path = "crates/rugkit-layout", version = "0.1.0" }
 rugkit-widgets = { path = "crates/rugkit-widgets", version = "0.1.0" }
 
-vello = "0.12"
+# Vendored and patched for GPU memory; see vendor/README.md. A real path dependency (not a
+# [patch]) so apps that depend on rugkit from outside this workspace get the patch too.
+vello = { path = "vendor/vello", version = "0.12.1" }
 parley = "0.13"
 winit = "0.30.13"
 pollster = "1.0"
@@ -35,6 +39,7 @@ clap = { version = "4.6", features = ["derive"] }
 notify = "9.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [workspace.lints.rust]
 missing_docs = "deny"
@@ -44,6 +49,6 @@ unsafe_code = "deny"
 all = { level = "warn", priority = -1 }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 strip = "symbols"
 codegen-units = 1

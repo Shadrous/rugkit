@@ -43,7 +43,8 @@ fn pool_sender() -> &'static Mutex<mpsc::Sender<Job>> {
 /// Global UI-thread wake handle + delivery queue for background tasks.
 struct DeliveryQueue {
     wakers: Mutex<Vec<WakeHandle>>,
-    tasks: Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
+    /// Completed work to finish on the UI thread that started it.
+    tasks: Mutex<Vec<(std::thread::ThreadId, Job)>>,
 }
 
 fn delivery_queue() -> &'static DeliveryQueue {
@@ -63,11 +64,16 @@ pub(crate) fn register_waker(wake: WakeHandle) {
 
 /// Drains any completed background deliveries onto the UI thread (called by `Ui::draw`).
 pub(crate) fn drain_deliveries() {
-    let items: Vec<_> = {
+    let me = std::thread::current().id();
+    let items: Vec<Job> = {
         let Ok(mut tasks) = delivery_queue().tasks.lock() else {
             return;
         };
-        std::mem::take(&mut *tasks)
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *tasks)
+            .into_iter()
+            .partition(|(t, _)| *t == me);
+        *tasks = others;
+        mine.into_iter().map(|(_, job)| job).collect()
     };
     if !items.is_empty() {
         batch(|| {
@@ -86,6 +92,26 @@ pub(crate) fn drain_deliveries() {
 thread_local! {
     /// UI-thread pollers that check shared completion slots and update their `Signal`.
     static PENDING_SIGNALS: RefCell<Vec<Box<dyn FnMut() -> bool>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `work` on the worker pool, then `then(result)` on the calling (UI) thread during its
+/// next frame, waking the window to draw that frame.
+#[cfg(feature = "images")]
+pub(crate) fn run_then_deliver<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(T) + Send + 'static,
+) {
+    let origin = std::thread::current().id();
+    let job: Job = Box::new(move || {
+        let result = work();
+        if let Ok(mut tasks) = delivery_queue().tasks.lock() {
+            tasks.push((origin, Box::new(move || then(result))));
+        }
+        wake_all();
+    });
+    if let Ok(tx) = pool_sender().lock() {
+        let _ = tx.send(job);
+    }
 }
 
 fn wake_all() {

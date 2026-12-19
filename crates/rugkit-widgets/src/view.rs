@@ -11,8 +11,8 @@ use crate::tree::{Content, NodeId, Tree, TreeHandle};
 
 /// Something that can be built into the view tree.
 ///
-/// A view is built once. After that, reactive properties (closures passed to setters) keep
-/// the built nodes up to date through fine-grained effects. Nothing is diffed or rebuilt.
+/// A view is built once. Reactive properties (closures passed to setters) keep the built
+/// nodes up to date. A container can mount and remove child views as its keyed data changes.
 pub trait View: 'static {
     /// Builds the view's nodes and returns the root node.
     fn build(self, cx: &mut BuildCx) -> NodeId;
@@ -180,10 +180,27 @@ impl<V: View> View for DirectionScope<V> {
     }
 }
 
-/// A list of child views: a tuple of views, or a `Vec` of one view type.
+/// A collection of child views, including tuples, vectors and reactive [keyed](crate::keyed) children.
 pub trait Children {
     /// Builds every child and returns their nodes in order.
     fn build_children(self, cx: &mut BuildCx) -> Vec<NodeId>;
+
+    /// Mounts children under a layout container. With `overlay`, all but the first child fill it.
+    #[doc(hidden)]
+    fn mount_children(self, cx: &mut BuildCx, parent: NodeId, overlay: bool)
+    where
+        Self: Sized,
+    {
+        let children = self.build_children(cx);
+        if overlay {
+            cx.with_tree(|tree| {
+                for &child in children.iter().skip(1) {
+                    tree.update_style(child, |style| style.absolute_fill = true);
+                }
+            });
+        }
+        cx.set_children(parent, children);
+    }
 }
 
 impl Children for () {

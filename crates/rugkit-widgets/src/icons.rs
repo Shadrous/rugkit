@@ -82,6 +82,28 @@ pub enum IconName {
     User,
     /// Menu hamburger (`menu`).
     Menu,
+    /// Play triangle (`play`).
+    Play,
+    /// Skip to previous (`skip-back`).
+    SkipBack,
+    /// Skip to next (`skip-forward`).
+    SkipForward,
+    /// Shuffle arrows (`shuffle`).
+    Shuffle,
+    /// Repeat arrows (`repeat`).
+    Repeat,
+    /// Speaker with sound waves (`volume-2`).
+    Volume,
+    /// Music queue (`list-music`).
+    ListMusic,
+    /// Library shelf (`library`).
+    Library,
+    /// Audio level bars (`audio-lines`).
+    AudioLines,
+    /// Clock with a counter-clockwise arrow (`history`).
+    History,
+    /// Broadcast waves (`radio`).
+    Radio,
 }
 
 impl IconName {
@@ -147,6 +169,35 @@ impl IconName {
                 "M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2 M12 3a4 4 0 1 0 0 8 4 4 0 1 0 0-8Z"
             }
             Self::Menu => "M4 12h16 M4 6h16 M4 18h16",
+            Self::Play => {
+                "M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"
+            }
+            Self::SkipBack => {
+                "M17.971 4.285A2 2 0 0 1 21 6v12a2 2 0 0 1-3.029 1.715l-9.997-5.998a2 2 0 0 1-.003-3.432z M3 20V4"
+            }
+            Self::SkipForward => {
+                "M21 4v16 M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z"
+            }
+            Self::Shuffle => {
+                "m18 14 4 4-4 4 M18 2l4 4-4 4 M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22 M2 6h1.972a4 4 0 0 1 3.6 2.2 M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"
+            }
+            Self::Repeat => {
+                "m17 2 4 4-4 4 M3 11v-1a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3"
+            }
+            Self::Volume => {
+                "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z M16 9a5 5 0 0 1 0 6 M19.364 18.364a9 9 0 0 0 0-12.728"
+            }
+            Self::ListMusic => {
+                "M16 5H3 M11 12H3 M11 19H3 M21 16V5 M18 13a3 3 0 1 0 0 6 3 3 0 1 0 0-6Z"
+            }
+            Self::Library => "m16 6 4 14 M12 6v14 M8 8v12 M4 4v16",
+            Self::AudioLines => "M2 10v3 M6 6v11 M10 3v18 M14 8v7 M18 5v13 M22 10v3",
+            Self::History => {
+                "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8 M3 3v5h5 M12 7v5l4 2"
+            }
+            Self::Radio => {
+                "M16.247 7.761a6 6 0 0 1 0 8.478 M19.075 4.933a10 10 0 0 1 0 14.134 M4.925 19.067a10 10 0 0 1 0-14.134 M7.753 16.239a6 6 0 0 1 0-8.478 M12 10a2 2 0 1 0 0 4 2 2 0 1 0 0-4Z"
+            }
         }
     }
 

@@ -1,17 +1,18 @@
 //! Core built-in widgets: [`text`], [`button`], [`text_input`], [`row`], [`column()`],
-//! [`zstack`], [`grid`] and [`image`].
+//! [`zstack`], [`grid`] and [`image()`].
 
 use std::rc::Rc;
 
 use rugkit_layout::{Align, Axis, Direction, Insets, Justify, LayoutStyle, Length};
 use rugkit_reactive::{Signal, signal};
-use rugkit_render::{Color, FontFamily, FontWeight, ImageData, Rect, TextStyle};
+use rugkit_render::{Color, FontFamily, FontWeight, ImageData, ImageFit, Rect, TextStyle};
 use rugkit_shell::Role;
 
 use crate::common::{Common, common_modifiers};
 use crate::prop::{IntoProp, Prop};
+use crate::text_input::TextInputState;
 use crate::theme::theme;
-use crate::tree::{Content, Interaction, Node, NodeId, TextInputState};
+use crate::tree::{Content, Interaction, Node, NodeId};
 use crate::view::{BuildCx, Children, View};
 
 // ---- Text -------------------------------------------------------------------------------
@@ -20,6 +21,7 @@ use crate::view::{BuildCx, Children, View};
 pub struct Text {
     content: Prop<String>,
     style: TextStyle,
+    elide: bool,
     color: Option<Prop<Color>>,
     common: Common,
 }
@@ -45,6 +47,7 @@ pub fn text(content: impl IntoProp<String>) -> Text {
     Text {
         content: content.into_prop(),
         style: TextStyle::new(17.0).color(t.ink),
+        elide: false,
         color: None,
         common: Common::default(),
     }
@@ -63,7 +66,7 @@ impl Text {
         self
     }
 
-    /// Typeface. The default is the rounded UI face.
+    /// Typeface. The default is the system UI face.
     pub fn family(mut self, family: FontFamily) -> Self {
         self.style.family = family;
         self
@@ -75,9 +78,25 @@ impl Text {
         self
     }
 
+    /// Gives every digit the same width (OpenType `tnum`), so text that shows changing
+    /// numbers (a clock, a progress time, a counter) keeps its width. Otherwise each change
+    /// can resize the text and move what's laid out around it, which animates.
+    pub fn tabular_numbers(mut self) -> Self {
+        self.style.tabular_numbers = true;
+        self
+    }
+
     /// Text colour (static or reactive). Changes animate.
     pub fn color(mut self, color: impl IntoProp<Color>) -> Self {
         self.color = Some(color.into_prop());
+        self
+    }
+
+    /// Keeps the text on one line and cuts it short with an ellipsis (`…`) when its box is
+    /// narrower than the text, instead of wrapping. The text can then shrink in a row like
+    /// any flexible child.
+    pub fn elide(mut self) -> Self {
+        self.elide = true;
         self
     }
 }
@@ -92,6 +111,7 @@ impl View for Text {
             Content::Text {
                 text: String::new(),
                 style: self.style,
+                elide: self.elide,
             },
         );
         cx.with_tree(|t| {
@@ -116,6 +136,7 @@ impl View for Text {
 enum Variant {
     Primary,
     Secondary,
+    Flat,
 }
 
 /// A pressable button. Created with [`button`].
@@ -127,8 +148,14 @@ pub struct Button {
     variant: Variant,
     tint: Option<Color>,
     label_color: Option<Prop<Color>>,
+    label_size: f32,
+    label_weight: FontWeight,
+    label_family: FontFamily,
+    leading: Option<crate::view::AnyView>,
     disabled: Option<Prop<bool>>,
     on_click: Option<Rc<dyn Fn()>>,
+    #[cfg(feature = "icons")]
+    icon: Option<(crate::icons::IconName, f64)>,
     common: Common,
 }
 
@@ -155,13 +182,28 @@ pub fn button(label: impl IntoProp<String>) -> Button {
         variant: Variant::Primary,
         tint: None,
         label_color: None,
+        label_size: 17.0,
+        label_weight: FontWeight::BOLD,
+        label_family: FontFamily::default(),
+        leading: None,
         disabled: None,
         on_click: None,
+        #[cfg(feature = "icons")]
+        icon: None,
         common: Common::default(),
     }
 }
 
 impl Button {
+    /// Shows a Lucide icon before the label, `size` logical pixels square, in the label's
+    /// colour. With an empty label (`button("")`) the button shows only the icon; give it an
+    /// [`a11y_label`](Self::a11y_label) so screen readers can name it.
+    #[cfg(feature = "icons")]
+    pub fn icon(mut self, name: crate::icons::IconName, size: f64) -> Self {
+        self.icon = Some((name, size));
+        self
+    }
+
     /// Runs `f` when the button is clicked or activated via keyboard/VoiceOver.
     pub fn on_click(mut self, f: impl Fn() + 'static) -> Self {
         self.on_click = Some(Rc::new(f));
@@ -180,16 +222,53 @@ impl Button {
         self
     }
 
-    /// A primary button in `color` instead of the theme accent.
+    /// Fills a primary button with `color` instead of the theme accent, or a
+    /// [`flat`](Self::flat) button with `color` instead of nothing.
     pub fn tint(mut self, color: Color) -> Self {
-        self.variant = Variant::Primary;
+        if self.variant != Variant::Flat {
+            self.variant = Variant::Primary;
+        }
         self.tint = Some(color);
+        self
+    }
+
+    /// No shadow, gloss or border: a plain fill (transparent unless [`tint`](Self::tint)ed)
+    /// that lightens on hover and squashes when pressed. For toolbars, media controls and
+    /// other dense rows of buttons. The label defaults to the theme's ink.
+    pub fn flat(mut self) -> Self {
+        self.variant = Variant::Flat;
         self
     }
 
     /// Disables the button (dims it and blocks clicks and focus), static or reactive.
     pub fn disabled(mut self, disabled: impl IntoProp<bool>) -> Self {
         self.disabled = Some(disabled.into_prop());
+        self
+    }
+
+    /// Label font size in logical pixels (default `17.0`).
+    pub fn label_size(mut self, size: f32) -> Self {
+        self.label_size = size;
+        self
+    }
+
+    /// Label font weight (default bold).
+    pub fn label_weight(mut self, weight: FontWeight) -> Self {
+        self.label_weight = weight;
+        self
+    }
+
+    /// Label typeface (default: the system UI face).
+    pub fn label_family(mut self, family: FontFamily) -> Self {
+        self.label_family = family;
+        self
+    }
+
+    /// Puts any view before the label, for example an icon drawn from an icon font. With an
+    /// empty label (`button("")`) the button shows only this view; give it an
+    /// [`a11y_label`](Self::a11y_label) so screen readers can name it.
+    pub fn leading(mut self, view: impl View + 'static) -> Self {
+        self.leading = Some(view.into_any());
         self
     }
 
@@ -210,9 +289,11 @@ impl View for Button {
         let focused = signal(false);
         let variant = self.variant;
         let custom_tint = self.tint;
+        let custom_border = self.common.border.is_some();
         let (rest_elevation, gloss) = match variant {
             Variant::Primary => (6.0, true),
             Variant::Secondary => (3.0, false),
+            Variant::Flat => (0.0, false),
         };
 
         let id = cx.node(
@@ -251,15 +332,46 @@ impl View for Button {
         let label_color = self.label_color.unwrap_or_else(|| {
             Prop::Dynamic(Rc::new(move || match variant {
                 Variant::Primary => Color::WHITE,
-                Variant::Secondary => label_theme().ink,
+                Variant::Secondary | Variant::Flat => label_theme().ink,
             }))
         });
-        let label = text(self.label)
-            .size(17.0)
-            .weight(FontWeight::BOLD)
-            .color(label_color)
-            .build(cx);
-        cx.set_children(id, vec![label]);
+        let mut children = Vec::with_capacity(2);
+        if let Some(view) = self.leading {
+            children.push(view.build(cx));
+        }
+        #[cfg(feature = "icons")]
+        if let Some((name, size)) = self.icon {
+            children.push(
+                crate::icons::icon(name)
+                    .size(size)
+                    .color(label_color.clone())
+                    .build(cx),
+            );
+        }
+        let icon_only =
+            !children.is_empty() && matches!(&self.label, Prop::Static(l) if l.is_empty());
+        if !icon_only {
+            children.push(
+                text(self.label)
+                    .size(self.label_size)
+                    .weight(self.label_weight)
+                    .family(self.label_family)
+                    .color(label_color)
+                    .build(cx),
+            );
+        }
+        if children.len() > 1 {
+            cx.with_tree(|t| t.update_style(id, |s| s.gap = 10.0));
+        }
+        if icon_only {
+            cx.with_tree(|t| {
+                t.update_style(id, |s| {
+                    s.padding = Insets::all(0.0);
+                    s.min_width = None;
+                })
+            });
+        }
+        cx.set_children(id, children);
 
         if let Some(disabled) = self.disabled {
             cx.bind(id, disabled, |tree, id, d| {
@@ -275,8 +387,19 @@ impl View for Button {
                 let base = match variant {
                     Variant::Primary => custom_tint.unwrap_or(t.accent),
                     Variant::Secondary => t.surface,
+                    Variant::Flat => custom_tint.unwrap_or(Color::TRANSPARENT),
                 };
-                let bg = if pressed.get() {
+                let bg = if variant == Variant::Flat && base.a < 0.01 {
+                    // A transparent flat button shows a faint ink wash instead.
+                    let wash = if pressed.get() {
+                        0.14
+                    } else if hovered.get() {
+                        0.08
+                    } else {
+                        0.0
+                    };
+                    t.ink.with_alpha(wash)
+                } else if pressed.get() {
                     base.mix(Color::BLACK, 0.10)
                 } else if hovered.get() {
                     base.mix(Color::WHITE, 0.10)
@@ -285,7 +408,7 @@ impl View for Button {
                 };
                 let tint = match variant {
                     Variant::Primary => custom_tint.unwrap_or(t.accent),
-                    Variant::Secondary => t.ink,
+                    Variant::Secondary | Variant::Flat => t.ink,
                 };
                 let border = if variant == Variant::Secondary {
                     t.border
@@ -294,11 +417,14 @@ impl View for Button {
                 };
                 (bg, tint, border)
             })),
-            |tree, id, (bg, tint, border)| {
+            move |tree, id, (bg, tint, border)| {
                 let n = &mut tree.nodes[id];
                 n.visual.shadow_tint = tint;
                 Node::animate(n.laid_out, &mut n.visual.background, bg);
-                Node::animate(n.laid_out, &mut n.visual.border_color, border);
+                // A `.border(..)` set by the caller owns the border colour.
+                if !custom_border {
+                    Node::animate(n.laid_out, &mut n.visual.border_color, border);
+                }
             },
         );
         cx.bind(
@@ -385,7 +511,10 @@ impl TextInput {
         self
     }
 
-    /// Enables a taller multiline plain-text field.
+    /// Enables a taller plain-text field that accepts line breaks and scrolls to its caret.
+    ///
+    /// Enter inserts a new line. Command+Enter (Control+Enter on other platforms) runs
+    /// the optional submit callback.
     pub fn multiline(mut self) -> Self {
         self.multiline = true;
         self
@@ -397,7 +526,7 @@ impl TextInput {
         self
     }
 
-    /// Runs `f` with the current text when Enter is pressed.
+    /// Runs `f` with the current text on Enter, or on Command+Enter in multiline mode.
     pub fn on_submit(mut self, f: impl Fn(String) + 'static) -> Self {
         self.on_submit = Some(Rc::new(f));
         self
@@ -431,7 +560,10 @@ impl View for TextInput {
                 preedit: None,
                 on_submit: self.on_submit,
                 cursor_rect: Rect::default(),
+                multiline: self.multiline,
                 scroll_x: 0.0,
+                scroll_y: 0.0,
+                preferred_x: None,
             }),
         );
         cx.with_tree(|tree| {
@@ -505,13 +637,13 @@ impl View for TextInput {
 
 // ---- Stack (row / column / grid / zstack) -----------------------------------------------
 
-type BuildChildren = Box<dyn FnOnce(&mut BuildCx) -> Vec<NodeId>>;
+type MountChildren = Box<dyn FnOnce(&mut BuildCx, NodeId, bool)>;
 
 /// A layout container (`row`, `column()`, `grid` or `zstack`).
 pub struct Stack {
     style: LayoutStyle,
     overlay_children: bool,
-    children: BuildChildren,
+    children: MountChildren,
     common: Common,
 }
 
@@ -529,7 +661,7 @@ fn stack(axis: Axis, children: impl Children + 'static) -> Stack {
             ..Default::default()
         },
         overlay_children: false,
-        children: Box::new(move |cx| children.build_children(cx)),
+        children: Box::new(move |cx, parent, overlay| children.mount_children(cx, parent, overlay)),
         common: Common::default(),
     }
 }
@@ -559,7 +691,7 @@ pub fn grid(columns: u16, children: impl Children + 'static) -> Stack {
             ..Default::default()
         },
         overlay_children: false,
-        children: Box::new(move |cx| children.build_children(cx)),
+        children: Box::new(move |cx, parent, overlay| children.mount_children(cx, parent, overlay)),
         common: Common::default(),
     }
 }
@@ -573,7 +705,7 @@ pub fn zstack(children: impl Children + 'static) -> Stack {
             ..Default::default()
         },
         overlay_children: true,
-        children: Box::new(move |cx| children.build_children(cx)),
+        children: Box::new(move |cx, parent, overlay| children.mount_children(cx, parent, overlay)),
         common: Common::default(),
     }
 }
@@ -609,15 +741,7 @@ common_modifiers!(Stack);
 impl View for Stack {
     fn build(self, cx: &mut BuildCx) -> NodeId {
         let id = cx.node(self.style, Content::None);
-        let children = (self.children)(cx);
-        if self.overlay_children {
-            for &child in children.iter().skip(1) {
-                cx.with_tree(|t| {
-                    t.update_style(child, |s| s.absolute_fill = true);
-                });
-            }
-        }
-        cx.set_children(id, children);
+        (self.children)(cx, id, self.overlay_children);
         self.common.apply(cx, id);
         id
     }
@@ -625,26 +749,91 @@ impl View for Stack {
 
 // ---- Image ------------------------------------------------------------------------------
 
-/// Displays an RGBA8 [`ImageData`] scaled to its layout box (clipped to corner radius).
+/// What an [`Image`] shows: pixels you already have, or a file loaded in the background.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageSource {
+    /// Decoded RGBA8 pixels.
+    Data(ImageData),
+    /// A file decoded off the UI thread through the shared image cache
+    /// ([`crate::images`]), at the size the widget is drawn at.
+    #[cfg(feature = "images")]
+    File(crate::images::ImageRequest),
+}
+
+impl From<ImageData> for ImageSource {
+    fn from(data: ImageData) -> Self {
+        Self::Data(data)
+    }
+}
+
+#[cfg(feature = "images")]
+impl From<crate::images::ImageRequest> for ImageSource {
+    fn from(request: crate::images::ImageRequest) -> Self {
+        Self::File(request)
+    }
+}
+
+/// Displays an image in its layout box, fitted as [`Image::fit`] says and clipped to its
+/// corner radius. Created with [`image()`].
 pub struct Image {
-    data: ImageData,
+    source: ImageSource,
+    fit: Option<ImageFit>,
+    placeholder: Option<Prop<Color>>,
     common: Common,
 }
 
 impl std::fmt::Debug for Image {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Image")
-            .field("width", &self.data.width())
-            .field("height", &self.data.height())
-            .finish()
+            .field("source", &self.source)
+            .field("fit", &self.fit)
+            .finish_non_exhaustive()
     }
 }
 
-/// Creates an [`Image`] widget from [`ImageData`].
-pub fn image(data: ImageData) -> Image {
+/// Creates an [`Image`] from [`ImageData`] or, with the default `images` feature, from an
+/// [`ImageRequest`](crate::images::ImageRequest) for a file.
+///
+/// Pixel data sizes the widget to its own pixel size unless you set `.width()`/`.height()`.
+/// A file image is 64×64 unless you size it or its container stretches it (as a
+/// [`zstack`] overlay, it fills the stack). It decodes in the background at exactly the
+/// size it's drawn at (layout size × display scale), sharing one decoded copy with every
+/// other widget showing the same file at that size. Until it's ready the widget shows its
+/// [`placeholder`](Image::placeholder) colour.
+///
+/// ```no_run
+/// use rugkit_render::ImageFit;
+/// use rugkit_widgets::image;
+/// use rugkit_widgets::images::ImageRequest;
+///
+/// let cover = image(ImageRequest::file("cover.jpg"))
+///     .fit(ImageFit::Cover)
+///     .width(56.0)
+///     .height(56.0)
+///     .radius(14.0);
+/// ```
+pub fn image(source: impl Into<ImageSource>) -> Image {
     Image {
-        data,
+        source: source.into(),
+        fit: None,
+        placeholder: None,
         common: Common::default(),
+    }
+}
+
+impl Image {
+    /// How the image fills its box: [`ImageFit::Fill`] (the default for pixel data),
+    /// [`ImageFit::Cover`] (the default for files) or [`ImageFit::Contain`].
+    pub fn fit(mut self, fit: ImageFit) -> Self {
+        self.fit = Some(fit);
+        self
+    }
+
+    /// Colour shown while a file image loads or if it fails (static or reactive).
+    /// Transparent by default.
+    pub fn placeholder(mut self, color: impl IntoProp<Color>) -> Self {
+        self.placeholder = Some(color.into_prop());
+        self
     }
 }
 
@@ -652,21 +841,76 @@ common_modifiers!(Image);
 
 impl View for Image {
     fn build(self, cx: &mut BuildCx) -> NodeId {
-        let w = f64::from(self.data.width());
-        let h = f64::from(self.data.height());
-        let data = self.data;
-        let id = cx.node(
-            LayoutStyle {
-                width: Length::Px(w),
-                height: Length::Px(h),
-                ..Default::default()
-            },
-            Content::Custom(Rc::new(move |p, rect, _| {
-                p.draw_image(rect, 0.0, &data);
-            })),
-        );
+        let data_size = match &self.source {
+            ImageSource::Data(data) => Some((f64::from(data.width()), f64::from(data.height()))),
+            #[cfg(feature = "images")]
+            ImageSource::File(_) => None,
+        };
+        // A plain cell, not a signal: bindings run while the tree is borrowed.
+        let placeholder = Rc::new(std::cell::Cell::new(Color::TRANSPARENT));
+        #[cfg(feature = "images")]
+        let placeholder_paint = placeholder.clone();
+        let paint: crate::tree::CustomPaint = match self.source {
+            ImageSource::Data(data) => {
+                let fit = self.fit.unwrap_or(ImageFit::Fill);
+                Rc::new(move |p, rect, _| p.draw_image_fit(rect, 0.0, &data, fit))
+            }
+            #[cfg(feature = "images")]
+            ImageSource::File(request) => {
+                let fit = self.fit.unwrap_or(ImageFit::Cover);
+                let shown: std::cell::RefCell<Option<ImageData>> = Default::default();
+                Rc::new(move |p, rect, _| {
+                    use crate::images::{ImageState, load_image};
+                    let req = match request.decode_size() {
+                        Some(_) => request.clone().fit(fit),
+                        None => {
+                            // Decode at the drawn size, in 8 px steps so resize animations
+                            // don't decode every frame.
+                            let px = |v: f64| ((v * p.scale()).ceil() as u32).div_ceil(8) * 8;
+                            request
+                                .clone()
+                                .size(px(rect.width()), px(rect.height()))
+                                .fit(fit)
+                        }
+                    };
+                    let mut shown = shown.borrow_mut();
+                    if let ImageState::Ready(image) = load_image(&req) {
+                        *shown = Some(image);
+                    }
+                    match shown.as_ref() {
+                        // Keep showing the previous size while a new one decodes.
+                        Some(image) => p.draw_image_fit(rect, 0.0, image, fit),
+                        None => {
+                            let color = placeholder_paint.get();
+                            if color.a > 0.0 {
+                                p.fill_rect(rect, 0.0, color);
+                            }
+                        }
+                    }
+                })
+            }
+        };
+        let id = match data_size {
+            Some((w, h)) => cx.node(
+                LayoutStyle {
+                    width: Length::Px(w),
+                    height: Length::Px(h),
+                    ..Default::default()
+                },
+                Content::Custom(paint),
+            ),
+            // A file's size is unknown until it decodes, and the decode size follows the
+            // layout, so it gets a natural 64×64 that stretching, growing or a `zstack`
+            // overlay can override.
+            None => cx.node(LayoutStyle::default(), Content::Sized(paint, (64.0, 64.0))),
+        };
+        if let Some(color) = self.placeholder {
+            cx.bind(id, color, move |_, _, c| placeholder.set(c));
+        }
         cx.with_tree(|t| {
-            t.nodes[id].role = Some(Role::Image);
+            let n = &mut t.nodes[id];
+            n.role = Some(Role::Image);
+            n.clip = true;
         });
         self.common.apply(cx, id);
         id

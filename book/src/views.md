@@ -7,15 +7,104 @@ Views in rugkit are plain Rust builder chains that implement `View`. They are bu
 - `row((a, b, c)).gap(12.0)` — horizontal flexbox (automatically mirrors in RTL).
 - `column((a, b, c)).gap(12.0)` — vertical flexbox.
 - `grid(3, (...)).gap(14.0)` — equal-column CSS Grid.
-- `zstack((base, overlay))` — stacked layers (used for modals and badges).
+- `zstack((base, overlay))` — stacked layers (used for modals and badges). The first child sizes the stack; later children fill it.
 - `scroll(child).height(400.0)` — clipped scroll viewport with spring scrolling.
 - `virtual_list(100_000, 32.0, |p, i, rect| ...)` — fixed-height virtualised list.
+
+## Reactive keyed children
+
+Use `keyed(items, key, view)` inside a `column`, `row`, `grid`, or `zstack` when the collection changes over time. Return a stable ID from `key`. Each ID keeps the same view, focus, selection, and local signals as it moves. Removing an ID disposes its view and its local signals. If multiple items share an ID, the first item is used.
+
+The row builder receives a signal with the latest item value. Read the current value in reactive properties and update the source collection by ID when a widget commits an edit. This editable row stores its text draft locally and updates the model on Return.
+
+```rust
+use rugkit::prelude::*;
+
+let tasks = signal(vec![(1, String::from("Outline")), (2, String::from("Review"))]);
+let list = column(keyed(
+    move || tasks.get(),
+    |task| task.0,
+    move |task| {
+        let (id, title) = task.get_untracked();
+        let draft = signal(title);
+        row((
+            text(move || task.with(|(_, title)| title.clone())),
+            text_input(draft).on_submit(move |title| {
+                tasks.update(|items| {
+                    if let Some(item) = items.iter_mut().find(|item| item.0 == id) {
+                        item.1 = title;
+                    }
+                });
+            }),
+        )).gap(12.0)
+    },
+)).gap(8.0);
+```
+
+Run `cargo run --release --example keyed_tasks` to try editing, inserting, removing, and reordering tasks. Use `virtual_list` or `table` when a collection needs fixed-height virtualisation.
 
 ## Core Widgets
 
 - `text`, `button`, `text_input` (single-line & `.multiline()`, with CJK IME & clipboard)
 - `checkbox`, `toggle`, `slider`, `radio`, `select`, `tabs`
 - `modal`, `popover`, `tooltip`, `image`, `icon(IconName::...)`
+
+Buttons are primary (accent fill with gloss and glow) by default. `.secondary()` gives a surface fill with a soft shadow, and `.flat()` a plain fill with no shadow, gloss or border, which suits toolbars and media controls. `.tint(color)` sets the fill, `.icon(IconName::Play, 24.0)` adds a leading icon (`button("")` with an icon is icon-only), and `.label_size(18.0)`, `.label_weight(...)` and `.label_color(...)` style the label.
+
+## Text editing and dialogs
+
+Use `text_input(value).multiline()` to edit plain text across multiple lines. Enter inserts a
+line break, Up and Down move between lines, and Home and End move within the current line.
+The viewport follows the caret as you type or navigate. Clipboard and IME input work across
+lines. Set `.on_submit(...)` to handle Command+Enter in multiline mode or Enter in a single-line
+field.
+
+Place `modal(open, content)` over the page in a `zstack`. Opening the dialog focuses its first
+enabled control, or the dialog itself if it has no focusable controls. While open, only the dialog
+responds to keyboard focus, accessibility actions, and pointer input. Escape or a click on the
+backdrop closes it and returns focus to the previous control when it is still available.
+Use `.a11y_label(...)` to name the dialog for screen readers.
+
+## Clipping and elided text
+
+`.clip()` on any view clips its content and children to its rounded frame, so a card with `.radius(28.0).clip()` rounds whatever is inside it (images, lists, overlays). Pointer input outside the frame doesn't reach clipped children.
+
+`text(...).elide()` keeps text on one line and cuts it short with `…` when it's wider than its frame. In a custom painter, `p.text_elided(text, origin, max_width, &style)` does the same, and `p.elide(text, max_width, &style)` returns the shortened string.
+
+## Images
+
+`image(source)` shows decoded pixels (`ImageData`) or, with the default `images` feature, a JPEG or PNG file:
+
+```rust
+use rugkit::images::ImageRequest;
+use rugkit::prelude::*;
+
+image(ImageRequest::file("covers/cover07.jpg"))
+    .fit(ImageFit::Cover) // or Contain, Fill
+    .placeholder(Color::rgb8(0x33, 0x36, 0x3d))
+    .width(56.0)
+    .height(56.0)
+    .radius(14.0)
+```
+
+A file image never blocks the UI thread. It decodes on rugkit's worker pool at the size it's drawn at (layout size × display scale), shows its placeholder colour until it's ready, and shares one decoded copy with every other image of the same file, size and fit. Its natural size is 64×64; set a size, let its container stretch it, or put it in a `zstack` to fill a pane. See [Async & Resources](async.md#image-loading) for the cache.
+
+## Virtualised lists
+
+`virtual_list(count, row_height, |p, i, rect| ...)` paints only the visible rows, straight into the frame, so 300 rows and a million cost the same. Each row is drawn with the `Painter`: text, `text_elided`, `draw_image_fit`, fills.
+
+```rust
+let scroll = ListScroll::new();
+virtual_list(songs.len(), 72.0, move |p, i, rect| { /* draw row i */ })
+    .hover_background(Color::rgb8(0x28, 0x2a, 0x2f))
+    .on_row_click(move |i| play(i))
+    .scroll_position(scroll.clone());
+
+// Elsewhere: jump to the middle of the list.
+scroll.scroll_to_fraction(0.5);
+```
+
+`.hover_background(color)` fills the row under the pointer before the row is drawn. `.on_row_click(|index| ...)` reports the row a primary click pressed and released on, counting scrolled rows; clicks below the last row are ignored. `.scroll_position(ListScroll)` shares the scroll offset so code can read it (`offset()`, which is reactive) or set it (`set_offset`, `scroll_to_fraction`). The list also scrolls with the wheel, trackpad and arrow keys. To show thumbnails in rows, call `rugkit::images::load_image` from the row painter; it returns at once, and the window redraws when the image is ready.
 
 ## Virtualised `Table`
 

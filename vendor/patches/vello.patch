@@ -1,0 +1,1009 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -97,6 +97,7 @@
+ 
+ [dependencies.vello_encoding]
+ version = "0.12.1"
++path = "../vello_encoding"
+ 
+ [dependencies.vello_shaders]
+ version = "0.12.1"
+--- a/src/bump.rs
++++ b/src/bump.rs
+@@ -0,0 +1,293 @@
++// Copyright 2026 the rugkit contributors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! Feedback-driven sizing of the bump-allocated buffers (rugkit patch).
++//!
++//! Upstream Vello allocates fixed capacities for its bump-allocated scratch buffers, about
++//! 165 MB whatever the scene. Here every render downloads the GPU's bump counters (36 bytes),
++//! which report how much of each buffer the frame actually needed even when it overflowed.
++//! The counters are read without blocking a frame or two later:
++//!
++//! - usage above 3/4 of a capacity grows it to twice the usage (next power of two), so steady
++//!   scenes and gradual growth never overflow;
++//! - an overflow (the GPU skips that frame's fine pass, so the target keeps the previous
++//!   frame) grows the capacity the same way and asks the caller to re-render, checked;
++//! - a checked render waits for its counters and retries until the frame fits;
++//! - [`BumpController::shrink`] fits the capacities to the peak since the last shrink.
++
++use std::collections::VecDeque;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU8, Ordering};
++
++use vello_encoding::{BumpAllocators, BumpCapacity};
++use wgpu::{Buffer, Device};
++
++/// The smallest capacities ever used (about 1 MB in all).
++pub(crate) const MIN_CAPACITY: BumpCapacity = BumpCapacity {
++    lines: 1 << 14,
++    bin_data: 1 << 14,
++    tiles: 1 << 14,
++    seg_counts: 1 << 14,
++    blend_spill: 1 << 12,
++    ptcl: 1 << 14,
++};
++
++const MAP_PENDING: u8 = 0;
++const MAP_OK: u8 = 1;
++const MAP_ERR: u8 = 2;
++
++/// Readbacks kept in flight before the oldest is dropped unread.
++const MAX_PENDING: usize = 4;
++
++struct Pending {
++    buf: Buffer,
++    state: Arc<AtomicU8>,
++}
++
++/// What the GPU needed, in elements, per bump buffer.
++#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Usage {
++    pub lines: u32,
++    pub bin_data: u32,
++    pub tiles: u32,
++    pub seg_counts: u32,
++    pub blend_spill: u32,
++    pub ptcl: u32,
++}
++
++impl Usage {
++    fn from_bump(bump: &BumpAllocators) -> Self {
++        Self {
++            lines: bump.lines,
++            bin_data: bump.binning,
++            tiles: bump.tile,
++            seg_counts: bump.seg_counts.max(bump.segments),
++            blend_spill: bump.blend,
++            // Coarse allocates in increments after the per-tile base; leave room for one more.
++            ptcl: bump.ptcl.saturating_add(PTCL_INCREMENT),
++        }
++    }
++
++    fn max(self, o: Self) -> Self {
++        Self {
++            lines: self.lines.max(o.lines),
++            bin_data: self.bin_data.max(o.bin_data),
++            tiles: self.tiles.max(o.tiles),
++            seg_counts: self.seg_counts.max(o.seg_counts),
++            blend_spill: self.blend_spill.max(o.blend_spill),
++            ptcl: self.ptcl.max(o.ptcl),
++        }
++    }
++}
++
++/// `PTCL_INCREMENT` in the coarse shader.
++const PTCL_INCREMENT: u32 = 256;
++
++/// Fits the bump capacities to GPU feedback.
++pub(crate) struct BumpController {
++    pub capacity: BumpCapacity,
++    /// Peak usage since the last shrink.
++    peak: Usage,
++    pending: VecDeque<Pending>,
++    /// An overflow was seen since the last call to `take_overflow`.
++    overflowed: bool,
++}
++
++impl BumpController {
++    pub fn new() -> Self {
++        Self {
++            capacity: MIN_CAPACITY,
++            peak: Usage::default(),
++            pending: VecDeque::new(),
++            overflowed: false,
++        }
++    }
++
++    /// Starts mapping this frame's downloaded counters.
++    pub fn track(&mut self, buf: Buffer) {
++        let state = Arc::new(AtomicU8::new(MAP_PENDING));
++        let flag = state.clone();
++        buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
++            flag.store(
++                if res.is_ok() { MAP_OK } else { MAP_ERR },
++                Ordering::Release,
++            );
++        });
++        self.pending.push_back(Pending { buf, state });
++        if self.pending.len() > MAX_PENDING {
++            // The GPU is far behind; drop the oldest readback (its buffer is still mapping,
++            // so it can't be reused).
++            self.pending.pop_front();
++        }
++    }
++
++    /// Reads every finished readback, oldest first, and returns their buffers for reuse.
++    /// Returns whether any of them overflowed.
++    pub fn collect(&mut self, recycled: &mut Vec<Buffer>) -> bool {
++        let mut overflow = false;
++        while let Some(front) = self.pending.front() {
++            match front.state.load(Ordering::Acquire) {
++                MAP_PENDING => break,
++                MAP_OK => {
++                    let p = self.pending.pop_front().expect("front exists");
++                    let bump: Option<BumpAllocators> =
++                        p.buf.slice(..).get_mapped_range().ok().map(|m| {
++                            bytemuck::pod_read_unaligned(&m[..size_of::<BumpAllocators>()])
++                        });
++                    p.buf.unmap();
++                    recycled.push(p.buf);
++                    if let Some(bump) = bump {
++                        overflow |= self.observe(&bump);
++                    }
++                }
++                _ => {
++                    self.pending.pop_front();
++                }
++            }
++        }
++        self.overflowed |= overflow;
++        overflow
++    }
++
++    /// Waits for every readback in flight and reads it.
++    pub fn settle(&mut self, device: &Device, recycled: &mut Vec<Buffer>) -> bool {
++        if !self.pending.is_empty() {
++            let _ = device.poll(wgpu::PollType::wait_indefinitely());
++        }
++        self.collect(recycled)
++    }
++
++    /// Whether an overflow was seen since the last call; clears the flag.
++    pub fn take_overflow(&mut self) -> bool {
++        std::mem::take(&mut self.overflowed)
++    }
++
++    /// Updates capacities from one frame's counters. Returns whether that frame overflowed.
++    fn observe(&mut self, bump: &BumpAllocators) -> bool {
++        let used = Usage::from_bump(bump);
++        log::trace!(
++            "vello bump: failed={:#x} used={used:?} capacity={:?}",
++            bump.failed,
++            self.capacity
++        );
++        self.peak = self.peak.max(used);
++        let cap = &mut self.capacity;
++        let failed = bump.failed != 0;
++        let mut overflow = failed;
++        let mut fit = |cap: &mut u32, used: u32| {
++            if used > *cap {
++                overflow = true;
++            }
++            if used.saturating_mul(4) > cap.saturating_mul(3) {
++                *cap = grow_to(used, *cap);
++            }
++        };
++        fit(&mut cap.lines, used.lines);
++        fit(&mut cap.bin_data, used.bin_data);
++        fit(&mut cap.tiles, used.tiles);
++        fit(&mut cap.seg_counts, used.seg_counts);
++        fit(&mut cap.blend_spill, used.blend_spill);
++        fit(&mut cap.ptcl, used.ptcl);
++        // A failing stage's own counter keeps counting past its capacity, so the growth above
++        // covers it; later stages don't run and report nothing, and grow on a later try.
++        // Coarse stops a tile at its first failed allocation, so its counters can fall short:
++        // double its buffers when it failed without them showing an overflow.
++        const COARSE: u32 = 0x10;
++        if failed && bump.failed & COARSE != 0 {
++            let double = |c: &mut u32| *c = c.saturating_mul(2).min(1 << 28);
++            if used.ptcl <= cap.ptcl {
++                double(&mut cap.ptcl);
++            }
++            if used.blend_spill <= cap.blend_spill {
++                double(&mut cap.blend_spill);
++            }
++        }
++        overflow
++    }
++
++    /// Fits capacities to twice the peak usage since the last shrink (never below the
++    /// minimum), then starts a new peak window. Returns whether any capacity shrank.
++    pub fn shrink(&mut self) -> bool {
++        let peak = std::mem::take(&mut self.peak);
++        let before = self.capacity;
++        let fit = |cap: &mut u32, used: u32, min: u32| {
++            let target = grow_to(used, min).max(min);
++            if target < *cap {
++                *cap = target;
++            }
++        };
++        let c = &mut self.capacity;
++        fit(&mut c.lines, peak.lines, MIN_CAPACITY.lines);
++        fit(&mut c.bin_data, peak.bin_data, MIN_CAPACITY.bin_data);
++        fit(&mut c.tiles, peak.tiles, MIN_CAPACITY.tiles);
++        fit(&mut c.seg_counts, peak.seg_counts, MIN_CAPACITY.seg_counts);
++        fit(
++            &mut c.blend_spill,
++            peak.blend_spill,
++            MIN_CAPACITY.blend_spill,
++        );
++        fit(&mut c.ptcl, peak.ptcl, MIN_CAPACITY.ptcl);
++        self.capacity != before
++    }
++}
++
++/// Twice `used`, rounded up to a power of two, and at least `floor`.
++fn grow_to(used: u32, floor: u32) -> u32 {
++    used.saturating_mul(2)
++        .max(1)
++        .checked_next_power_of_two()
++        .unwrap_or(1 << 31)
++        .max(floor)
++        .min(1 << 28)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn bump(lines: u32, failed: u32) -> BumpAllocators {
++        BumpAllocators {
++            failed,
++            lines,
++            ..Default::default()
++        }
++    }
++
++    #[test]
++    fn grows_before_overflow_and_after() {
++        let mut c = BumpController::new();
++        let start = c.capacity.lines;
++        // Half full: no change.
++        assert!(!c.observe(&bump(start / 2, 0)));
++        assert_eq!(c.capacity.lines, start);
++        // Over 3/4: grows ahead of an overflow.
++        assert!(!c.observe(&bump(start - 1, 0)));
++        assert_eq!(c.capacity.lines, start * 2);
++        // Overflow: reported, and grown to twice the demand.
++        let demand = start * 5;
++        assert!(c.observe(&bump(demand, 0x4)));
++        assert!(c.capacity.lines >= demand * 2);
++    }
++
++    #[test]
++    fn shrinks_to_peak() {
++        let mut c = BumpController::new();
++        c.observe(&bump(1 << 20, 0));
++        let big = c.capacity.lines;
++        assert!(big >= 1 << 21);
++        // The peak window still holds the big frame: no shrink below it.
++        c.shrink();
++        assert_eq!(c.capacity.lines, big);
++        // A quiet window shrinks back to the floor.
++        c.observe(&bump(100, 0));
++        assert!(c.shrink());
++        assert_eq!(c.capacity.lines, MIN_CAPACITY.lines);
++    }
++
++    #[test]
++    fn grow_to_rounds_up() {
++        assert_eq!(grow_to(3, 1), 8);
++        assert_eq!(grow_to(0, 16), 16);
++        assert_eq!(grow_to(u32::MAX, 1), 1 << 28);
++    }
++}
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -108,6 +108,8 @@
+     reason = "Deferred, only apply in some feature sets so not expect"
+ )]
+ 
++#[cfg(feature = "wgpu")]
++mod bump;
+ mod debug;
+ mod recording;
+ mod render;
+@@ -334,6 +336,8 @@
+     resolver: Resolver,
+     image_atlas: Option<recording::ImageProxy>,
+     shaders: FullShaders,
++    /// Feedback-driven bump buffer capacities (rugkit patch).
++    bump: bump::BumpController,
+     #[cfg(feature = "debug_layers")]
+     debug: debug::DebugRenderer,
+     #[cfg(feature = "wgpu-profiler")]
+@@ -433,6 +437,10 @@
+     /// Creates a new renderer for the specified device.
+     pub fn new(device: &Device, options: RendererOptions) -> Result<Self> {
+         let mut engine = WgpuEngine::new(options.use_cpu, options.pipeline_cache.clone());
++        engine.mappable_bump = !options.use_cpu
++            && device
++                .features()
++                .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+         // If we are running in parallel (i.e. the number of threads is not 1)
+         if options.num_init_threads != NonZeroUsize::new(1) {
+             #[cfg(not(target_arch = "wasm32"))]
+@@ -450,6 +458,7 @@
+             resolver: Resolver::new(),
+             image_atlas: None,
+             shaders,
++            bump: bump::BumpController::new(),
+             #[cfg(feature = "debug_layers")]
+             debug,
+             #[cfg(feature = "wgpu-profiler")]
+@@ -481,12 +490,114 @@
+         texture: &TextureView,
+         params: &RenderParams,
+     ) -> Result<()> {
+-        let (recording, target) = render::render_full(
++        self.collect_feedback();
++        self.render_once(device, queue, scene, texture, params)
++    }
++
++    /// Like [`Self::render_to_texture`], but waits for the GPU to report whether the frame fit
++    /// in the scratch buffers, and if it didn't, grows them and renders again.
++    ///
++    /// (rugkit patch.) Use it for a frame that must be complete: the first frame into a new
++    /// texture, or the frame after [`Self::take_overflow`] reported a dropped one. It blocks
++    /// until the GPU finishes, so ordinary frames should use `render_to_texture`, whose
++    /// feedback arrives without blocking a frame or two later.
++    pub fn render_to_texture_checked(
++        &mut self,
++        device: &Device,
++        queue: &Queue,
++        scene: &Scene,
++        texture: &TextureView,
++        params: &RenderParams,
++    ) -> Result<()> {
++        self.settle_feedback(device);
++        let _ = self.bump.take_overflow();
++        // Each retry at least doubles a failing buffer, so a handful always suffices.
++        for _ in 0..12 {
++            self.render_once(device, queue, scene, texture, params)?;
++            self.settle_feedback(device);
++            if !self.bump.take_overflow() {
++                return Ok(());
++            }
++        }
++        log::warn!("vello: scene still overflows scratch memory after 12 retries");
++        Ok(())
++    }
++
++    /// Whether a frame rendered by [`Self::render_to_texture`] overflowed the scratch buffers
++    /// since the last call (rugkit patch). The GPU skipped that frame's fine pass, leaving the
++    /// target's previous contents; the capacities have already grown, so render again (ideally
++    /// with [`Self::render_to_texture_checked`]).
++    pub fn take_overflow(&mut self) -> bool {
++        self.collect_feedback();
++        self.bump.take_overflow()
++    }
++
++    /// Waits for the GPU to report on every frame in flight (rugkit patch). Call it before a
++    /// window goes idle, then [`Self::take_overflow`], so an overflowing last frame isn't
++    /// left on screen.
++    pub fn settle(&mut self, device: &Device) {
++        self.settle_feedback(device);
++    }
++
++    /// Releases scratch GPU memory (rugkit patch): fits the bump buffer capacities to twice
++    /// the peak since the last release and destroys every pooled buffer. The next frame
++    /// recreates what it needs. Also drops the images the last frame didn't draw and shrinks
++    /// the image atlas to fit the rest. Call it when a window has gone idle.
++    pub fn release_scratch(&mut self, device: &Device) {
++        self.settle_feedback(device);
++        self.bump.shrink();
++        self.engine.release_pool();
++        if self.resolver.trim_images()
++            && let Some(atlas) = self.image_atlas.take()
++        {
++            self.engine.release_image(atlas);
++        }
++    }
++
++    /// Bytes of GPU scratch memory the renderer holds between frames: pooled buffers, plus
++    /// the bump buffer capacities the next frame will use (rugkit patch).
++    pub fn scratch_bytes(&self) -> u64 {
++        self.engine.pooled_bytes()
++    }
++
++    /// Bytes the bump-allocated buffers of the next frame will take, excluding the
++    /// per-tile command list base (rugkit patch).
++    pub fn bump_capacity_bytes(&self) -> u64 {
++        self.bump.capacity.size_in_bytes()
++    }
++
++    fn collect_feedback(&mut self) {
++        let mut recycled = Vec::new();
++        self.bump.collect(&mut recycled);
++        for buf in recycled {
++            self.engine.recycle_download(buf);
++        }
++    }
++
++    fn settle_feedback(&mut self, device: &Device) {
++        let mut recycled = Vec::new();
++        self.bump.settle(device, &mut recycled);
++        for buf in recycled {
++            self.engine.recycle_download(buf);
++        }
++    }
++
++    fn render_once(
++        &mut self,
++        device: &Device,
++        queue: &Queue,
++        scene: &Scene,
++        texture: &TextureView,
++        params: &RenderParams,
++    ) -> Result<()> {
++        let (recording, target, bump_buf) = render::render_full(
+             scene,
+             &mut self.resolver,
+             &self.shaders,
+             &mut self.image_atlas,
+             params,
++            &self.bump.capacity,
++            !self.engine.mappable_bump,
+         );
+         let external_resources = [ExternalResource::Image(
+             *target.as_image().unwrap(),
+@@ -501,6 +612,11 @@
+             #[cfg(feature = "wgpu-profiler")]
+             &mut self.profiler,
+         )?;
++        if let Some(buf) = self.engine.take_download(bump_buf) {
++            self.bump.track(buf);
++        } else if let Some(buf) = self.engine.take_finished_bump() {
++            self.bump.track(buf);
++        }
+         // N.B. This is horrible; this integration of wgpu-profiler really needs some work...
+         #[cfg(feature = "wgpu-profiler")]
+         {
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -21,6 +21,8 @@
+ 
+ /// State for a render in progress.
+ pub struct Render {
++    /// Capacities of the bump-allocated buffers (rugkit patch).
++    pub(crate) capacity: vello_encoding::BumpCapacity,
+     fine_wg_count: Option<WorkgroupSize>,
+     fine_resources: Option<FineResources>,
+     mask_buf: Option<ResourceProxy>,
+@@ -87,28 +89,50 @@
+     shaders: &FullShaders,
+     image_atlas: &mut Option<ImageProxy>,
+     params: &RenderParams,
+-) -> (Recording, ResourceProxy) {
+-    render_encoding_full(scene.encoding(), resolver, shaders, image_atlas, params)
++    capacity: &vello_encoding::BumpCapacity,
++    download_bump: bool,
++) -> (Recording, ResourceProxy, BufferProxy) {
++    render_encoding_full(
++        scene.encoding(),
++        resolver,
++        shaders,
++        image_atlas,
++        params,
++        capacity,
++        download_bump,
++    )
+ }
+ 
+ #[cfg(feature = "wgpu")]
+ /// Create a single recording with both coarse and fine render stages.
+ ///
+-/// This function is not recommended when the scene can be complex, as it does not
+-/// implement robust dynamic memory.
++/// rugkit patch: with `download_bump`, the bump buffer (returned as the third value) is
++/// downloaded so the caller can size the bump-allocated buffers from what the GPU used, and
++/// re-render when an allocation failed. (Without it, the caller maps the bump buffer itself.)
++/// A failed fine pass leaves the target untouched.
+ pub(crate) fn render_encoding_full(
+     encoding: &Encoding,
+     resolver: &mut Resolver,
+     shaders: &FullShaders,
+     image_atlas: &mut Option<ImageProxy>,
+     params: &RenderParams,
+-) -> (Recording, ResourceProxy) {
++    capacity: &vello_encoding::BumpCapacity,
++    download_bump: bool,
++) -> (Recording, ResourceProxy, BufferProxy) {
+     let mut render = Render::new();
+-    let mut recording =
+-        render.render_encoding_coarse(encoding, resolver, shaders, image_atlas, params, false);
++    render.capacity = *capacity;
++    let mut recording = render.render_encoding_coarse(
++        encoding,
++        resolver,
++        shaders,
++        image_atlas,
++        params,
++        download_bump,
++    );
+     let out_image = render.out_image();
++    let bump = render.bump_buf();
+     render.record_fine(shaders, &mut recording);
+-    (recording, out_image.into())
++    (recording, out_image.into(), bump)
+ }
+ 
+ impl Default for Render {
+@@ -120,6 +144,7 @@
+ impl Render {
+     pub fn new() -> Self {
+         Self {
++            capacity: vello_encoding::BumpCapacity::default(),
+             fine_wg_count: None,
+             fine_resources: None,
+             mask_buf: None,
+@@ -201,8 +226,13 @@
+         for image in images.images {
+             recording.write_image(image_atlas, image.1, image.2, image.0.clone());
+         }
+-        let cpu_config =
+-            RenderConfig::new(&layout, params.width, params.height, &params.base_color);
++        let cpu_config = RenderConfig::with_capacity(
++            &layout,
++            params.width,
++            params.height,
++            &params.base_color,
++            &self.capacity,
++        );
+         // HACK: The coarse workgroup counts is the number of active bins.
+         if (cpu_config.workgroup_counts.coarse.0
+             * cpu_config.workgroup_counts.coarse.1
+--- a/src/wgpu_engine.rs
++++ b/src/wgpu_engine.rs
+@@ -41,8 +41,16 @@
+     /// The `Texture` should have the same size as the `Image`.
+     pub(crate) image_overrides: HashMap<u64, wgpu::TexelCopyTextureInfoBase<Texture>>,
+     pipeline_cache: Option<PipelineCache>,
++    /// The device can map storage buffers (`MAPPABLE_PRIMARY_BUFFERS`, unified memory), so the
++    /// bump counters are read straight from the bump buffer, with no copy (rugkit patch).
++    pub(crate) mappable_bump: bool,
++    /// The last recording's bump buffer, when `mappable_bump` (rugkit patch).
++    finished_bump: Option<Buffer>,
+ }
+ 
++/// Label of Vello's bump allocator buffer.
++pub(crate) const BUMP_LABEL: &str = "vello.bump_buf";
++
+ enum PipelineState {
+     Compute(ComputePipeline),
+     #[cfg(feature = "debug_layers")]
+@@ -118,11 +126,67 @@
+     name: &'static str,
+ }
+ 
++/// A command encoder that keeps one compute pass open across consecutive dispatches (rugkit
++/// patch).
++///
++/// Upstream opens a pass for every dispatch. wgpu records each pass, and the barriers before
++/// it, as separate native command buffers, so a frame took dozens of them. Dispatches in one
++/// pass still see each other's writes: in WebGPU each dispatch is its own usage scope.
++struct PassEncoder {
++    // Declared before the encoder, so that it's dropped (ended) first.
++    pass: Option<wgpu::ComputePass<'static>>,
++    encoder: CommandEncoder,
++}
++
++impl PassEncoder {
++    fn new(encoder: CommandEncoder) -> Self {
++        Self {
++            pass: None,
++            encoder,
++        }
++    }
++
++    /// The open compute pass, or a new one.
++    fn compute_pass(&mut self) -> &mut wgpu::ComputePass<'static> {
++        self.pass.get_or_insert_with(|| {
++            self.encoder
++                .begin_compute_pass(&ComputePassDescriptor::default())
++                .forget_lifetime()
++        })
++    }
++
++    /// Ends the compute pass, if one is open.
++    fn end_pass(&mut self) {
++        self.pass = None;
++    }
++
++    /// The encoder, for commands outside a compute pass. Ends the open pass.
++    fn commands(&mut self) -> &mut CommandEncoder {
++        self.end_pass();
++        &mut self.encoder
++    }
++
++    fn finish(mut self) -> wgpu::CommandBuffer {
++        self.end_pass();
++        self.encoder.finish()
++    }
++}
++
++/// Buffers kept for reuse between recordings.
++///
++/// rugkit patch: each buffer remembers the recording that last returned it, and buffers that
++/// sat unused for [`POOL_MAX_AGE`] recordings are destroyed. Upstream keeps every buffer of
++/// every size class ever used, so memory only grows as scenes change size.
+ #[derive(Default)]
+ struct ResourcePool {
+-    bufs: HashMap<BufferProperties, Vec<Buffer>>,
++    bufs: HashMap<BufferProperties, Vec<(Buffer, u64)>>,
++    /// Number of completed recordings.
++    generation: u64,
+ }
+ 
++/// Recordings an idle pooled buffer survives (about two seconds at 60 frames per second).
++const POOL_MAX_AGE: u64 = 120;
++
+ /// The transient bind map contains short-lifetime resources.
+ ///
+ /// In particular, it has resources scoped to a single call of
+@@ -390,10 +454,11 @@
+         let mut free_images: HashSet<ResourceId> = HashSet::default();
+         let mut transient_map = TransientBindMap::new(external_resources);
+ 
+-        let mut encoder =
+-            device.create_command_encoder(&CommandEncoderDescriptor { label: Some(label) });
++        let mut encoder = PassEncoder::new(
++            device.create_command_encoder(&CommandEncoderDescriptor { label: Some(label) }),
++        );
+         #[cfg(feature = "wgpu-profiler")]
+-        let query = profiler.begin_query(label, &mut encoder);
++        let query = profiler.begin_query(label, encoder.commands());
+         for command in &recording.commands {
+             match command {
+                 Command::Upload(buf_proxy, bytes) => {
+@@ -484,7 +549,7 @@
+                         .block_copy_size(None)
+                         .expect("ImageFormat must have a valid block size");
+                     if let Some(overrider) = self.image_overrides.get(&image.data.id()) {
+-                        encoder.copy_texture_to_texture(
++                        encoder.commands().copy_texture_to_texture(
+                             wgpu::TexelCopyTextureInfo {
+                                 texture: &overrider.texture,
+                                 mip_level: overrider.mip_level,
+@@ -564,12 +629,12 @@
+                                 &mut encoder,
+                                 &wgpu_shader.bind_group_layout,
+                                 bindings,
++                                self.mappable_bump,
+                             );
+-                            let mut cpass =
+-                                encoder.begin_compute_pass(&ComputePassDescriptor::default());
++                            let cpass = encoder.compute_pass();
+                             #[cfg(feature = "wgpu-profiler")]
+                             let query = profiler
+-                                .begin_query(shader.label, &mut cpass)
++                                .begin_query(shader.label, cpass)
+                                 .with_parent(Some(&query));
+                             #[cfg_attr(
+                                 not(feature = "debug_layers"),
+@@ -585,7 +650,10 @@
+                             cpass.set_bind_group(0, &bind_group, &[]);
+                             cpass.dispatch_workgroups(x, y, z);
+                             #[cfg(feature = "wgpu-profiler")]
+-                            profiler.end_query(&mut cpass, query);
++                            {
++                                profiler.end_query(cpass, query);
++                                encoder.end_pass();
++                            }
+                         }
+                     }
+                 }
+@@ -615,6 +683,7 @@
+                                 &mut encoder,
+                                 &wgpu_shader.bind_group_layout,
+                                 bindings,
++                                self.mappable_bump,
+                             );
+                             transient_map.materialize_gpu_buf_for_indirect(
+                                 &mut self.bind_map,
+@@ -623,11 +692,10 @@
+                                 queue,
+                                 proxy,
+                             );
+-                            let mut cpass =
+-                                encoder.begin_compute_pass(&ComputePassDescriptor::default());
++                            let cpass = encoder.compute_pass();
+                             #[cfg(feature = "wgpu-profiler")]
+                             let query = profiler
+-                                .begin_query(shader.label, &mut cpass)
++                                .begin_query(shader.label, cpass)
+                                 .with_parent(Some(&query));
+                             #[cfg_attr(
+                                 not(feature = "debug_layers"),
+@@ -646,7 +714,10 @@
+                             )?;
+                             cpass.dispatch_workgroups_indirect(buf, *offset);
+                             #[cfg(feature = "wgpu-profiler")]
+-                            profiler.end_query(&mut cpass, query);
++                            {
++                                profiler.end_query(cpass, query);
++                                encoder.end_pass();
++                            }
+                         }
+                     }
+                 }
+@@ -666,6 +737,7 @@
+                         &mut encoder,
+                         &shader.bind_group_layout,
+                         &draw_params.resources,
++                        self.mappable_bump,
+                     );
+                     if let Some(proxy) = &draw_params.vertex_buffer {
+                         transient_map.materialize_gpu_buf_for_indirect(
+@@ -678,30 +750,33 @@
+                     }
+                     let render_target = transient_map
+                         .materialize_external_image_for_render_pass(&draw_params.target);
+-                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+-                        label: None,
+-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+-                            view: render_target,
+-                            depth_slice: None,
+-                            resolve_target: None,
+-                            ops: wgpu::Operations {
+-                                load: match draw_params.clear_color {
+-                                    Some(c) => wgpu::LoadOp::Clear(wgpu::Color {
+-                                        r: c[0] as f64,
+-                                        g: c[1] as f64,
+-                                        b: c[2] as f64,
+-                                        a: c[3] as f64,
+-                                    }),
+-                                    None => wgpu::LoadOp::Load,
+-                                },
+-                                store: wgpu::StoreOp::Store,
+-                            },
+-                        })],
+-                        depth_stencil_attachment: None,
+-                        occlusion_query_set: None,
+-                        timestamp_writes: None,
+-                        multiview_mask: None,
+-                    });
++                    let mut rpass =
++                        encoder
++                            .commands()
++                            .begin_render_pass(&wgpu::RenderPassDescriptor {
++                                label: None,
++                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                                    view: render_target,
++                                    depth_slice: None,
++                                    resolve_target: None,
++                                    ops: wgpu::Operations {
++                                        load: match draw_params.clear_color {
++                                            Some(c) => wgpu::LoadOp::Clear(wgpu::Color {
++                                                r: c[0] as f64,
++                                                g: c[1] as f64,
++                                                b: c[2] as f64,
++                                                a: c[3] as f64,
++                                            }),
++                                            None => wgpu::LoadOp::Load,
++                                        },
++                                        store: wgpu::StoreOp::Store,
++                                    },
++                                })],
++                                depth_stencil_attachment: None,
++                                occlusion_query_set: None,
++                                timestamp_writes: None,
++                                multiview_mask: None,
++                            });
+                     #[cfg(feature = "wgpu-profiler")]
+                     let query = profiler
+                         .begin_query(label, &mut rpass)
+@@ -750,7 +825,9 @@
+                             .get_gpu_buf(proxy.id)
+                             .ok_or(Error::UnavailableBufferUsed(proxy.name, "download"))?;
+                         let buf = self.pool.get_buf(proxy.size, "download", usage, device);
+-                        encoder.copy_buffer_to_buffer(src_buf, 0, &buf, 0, proxy.size);
++                        encoder
++                            .commands()
++                            .copy_buffer_to_buffer(src_buf, 0, &buf, 0, proxy.size);
+                         buf
+                     };
+                     self.downloads.insert(proxy.id, buf);
+@@ -758,7 +835,9 @@
+                 Command::Clear(proxy, offset, size) => {
+                     if let Some(buf) = self.bind_map.get_buf(*proxy) {
+                         match &buf.buffer {
+-                            MaterializedBuffer::Gpu(b) => encoder.clear_buffer(b, *offset, *size),
++                            MaterializedBuffer::Gpu(b) => {
++                                encoder.commands().clear_buffer(b, *offset, *size);
++                            }
+                             MaterializedBuffer::Cpu(b) => {
+                                 let mut slice = &mut b.borrow_mut()[*offset as usize..];
+                                 if let Some(size) = size {
+@@ -780,23 +859,34 @@
+             }
+         }
+         #[cfg(feature = "wgpu-profiler")]
+-        profiler.end_query(&mut encoder, query);
++        profiler.end_query(encoder.commands(), query);
+         // TODO: This only actually needs to happen once per frame, but run_recording happens two or three times
+         #[cfg(feature = "wgpu-profiler")]
+-        profiler.resolve_queries(&mut encoder);
++        profiler.resolve_queries(encoder.commands());
+         queue.submit(Some(encoder.finish()));
+         for id in free_bufs {
+             if let Some(buf) = self.bind_map.buf_map.remove(&id)
+                 && let MaterializedBuffer::Gpu(gpu_buf) = buf.buffer
+             {
++                if self.mappable_bump && buf.label == BUMP_LABEL {
++                    self.finished_bump = Some(gpu_buf);
++                    continue;
++                }
+                 let props = BufferProperties {
+                     size: gpu_buf.size(),
+                     usages: gpu_buf.usage(),
+                     name: buf.label,
+                 };
+-                self.pool.bufs.entry(props).or_default().push(gpu_buf);
++                let generation = self.pool.generation;
++                self.pool
++                    .bufs
++                    .entry(props)
++                    .or_default()
++                    .push((gpu_buf, generation));
+             }
+         }
++        self.pool.generation += 1;
++        self.pool.trim(POOL_MAX_AGE);
+         for id in free_images {
+             if let Some((texture, _view)) = self.bind_map.image_map.remove(&id) {
+                 // TODO: have a pool to avoid needless re-allocation
+@@ -814,6 +904,53 @@
+         self.downloads.remove(&buf.id);
+     }
+ 
++    /// Removes a finished download from the engine, so the caller can map it (rugkit patch).
++    pub(crate) fn take_download(&mut self, buf: BufferProxy) -> Option<Buffer> {
++        self.downloads.remove(&buf.id)
++    }
++
++    /// Takes the last recording's bump buffer, when `mappable_bump` (rugkit patch).
++    pub(crate) fn take_finished_bump(&mut self) -> Option<Buffer> {
++        self.finished_bump.take()
++    }
++
++    /// Returns an unmapped download or bump buffer to the pool for reuse (rugkit patch).
++    pub(crate) fn recycle_download(&mut self, buf: Buffer) {
++        let name = if buf.usage().contains(BufferUsages::STORAGE) {
++            BUMP_LABEL
++        } else {
++            "download"
++        };
++        let props = BufferProperties {
++            size: buf.size(),
++            usages: buf.usage(),
++            name,
++        };
++        let generation = self.pool.generation;
++        self.pool
++            .bufs
++            .entry(props)
++            .or_default()
++            .push((buf, generation));
++    }
++
++    /// Destroys all pooled scratch buffers (rugkit patch). They're recreated on demand.
++    pub(crate) fn release_pool(&mut self) {
++        self.pool.clear();
++    }
++
++    /// Destroys a persistent image (rugkit patch). The next recording must use a new proxy.
++    pub(crate) fn release_image(&mut self, proxy: ImageProxy) {
++        if let Some((texture, _view)) = self.bind_map.image_map.remove(&proxy.id) {
++            texture.destroy();
++        }
++    }
++
++    /// Bytes currently held by pooled scratch buffers (rugkit patch).
++    pub(crate) fn pooled_bytes(&self) -> u64 {
++        self.pool.bytes()
++    }
++
+     fn create_bind_group_layout_entries(
+         layout: impl Iterator<Item = (BindType, wgpu::ShaderStages)>,
+     ) -> Vec<wgpu::BindGroupLayoutEntry> {
+@@ -1017,7 +1154,7 @@
+             name,
+         };
+         if let Some(buf_vec) = self.bufs.get_mut(&props)
+-            && let Some(buf) = buf_vec.pop()
++            && let Some((buf, _)) = buf_vec.pop()
+         {
+             return buf;
+         }
+@@ -1029,6 +1166,38 @@
+         })
+     }
+ 
++    /// Destroys buffers that haven't been reused for `max_age` recordings.
++    fn trim(&mut self, max_age: u64) {
++        let generation = self.generation;
++        self.bufs.retain(|_, bufs| {
++            bufs.retain(|(buf, returned)| {
++                let keep = generation.saturating_sub(*returned) <= max_age;
++                if !keep {
++                    buf.destroy();
++                }
++                keep
++            });
++            !bufs.is_empty()
++        });
++    }
++
++    /// Destroys every pooled buffer.
++    fn clear(&mut self) {
++        for (_, bufs) in self.bufs.drain() {
++            for (buf, _) in bufs {
++                buf.destroy();
++            }
++        }
++    }
++
++    /// Bytes held by pooled buffers.
++    fn bytes(&self) -> u64 {
++        self.bufs
++            .iter()
++            .map(|(props, bufs)| props.size * bufs.len() as u64)
++            .sum()
++    }
++
+     /// Quantize a size up to the nearest size class.
+     fn size_class(x: u64, bits: u32) -> u64 {
+         if x > 1 << bits {
+@@ -1118,9 +1287,10 @@
+         pool: &mut ResourcePool,
+         device: &Device,
+         queue: &Queue,
+-        encoder: &mut CommandEncoder,
++        encoder: &mut PassEncoder,
+         layout: &BindGroupLayout,
+         bindings: &[ResourceProxy],
++        mappable_bump: bool,
+     ) -> BindGroup {
+         for proxy in bindings {
+             match proxy {
+@@ -1136,14 +1306,21 @@
+                     match bind_map.buf_map.entry(proxy.id) {
+                         Entry::Vacant(v) => {
+                             // TODO: only some buffers will need indirect & vertex, but does it hurt?
+-                            let usage = BufferUsages::COPY_SRC
+-                                | BufferUsages::COPY_DST
+-                                | BufferUsages::STORAGE
+-                                | BufferUsages::INDIRECT
+-                                | BufferUsages::VERTEX;
++                            // rugkit patch: a mappable bump buffer is read back directly.
++                            let usage = if mappable_bump && proxy.name == BUMP_LABEL {
++                                BufferUsages::MAP_READ
++                                    | BufferUsages::COPY_DST
++                                    | BufferUsages::STORAGE
++                            } else {
++                                BufferUsages::COPY_SRC
++                                    | BufferUsages::COPY_DST
++                                    | BufferUsages::STORAGE
++                                    | BufferUsages::INDIRECT
++                                    | BufferUsages::VERTEX
++                            };
+                             let buf = pool.get_buf(proxy.size, proxy.name, usage, device);
+                             if bind_map.pending_clears.remove(&proxy.id) {
+-                                encoder.clear_buffer(&buf, 0, None);
++                                encoder.commands().clear_buffer(&buf, 0, None);
+                             }
+                             v.insert(BindMapBuffer {
+                                 buffer: MaterializedBuffer::Gpu(buf),

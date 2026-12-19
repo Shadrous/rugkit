@@ -4,6 +4,7 @@
 //! column resizing, single and multi-row selection (`⌘`-click, `Shift`-click, arrow keys),
 //! and custom cell renderers.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -324,11 +325,12 @@ impl<T: Clone + 'static> View for Table<T> {
                         let last = (first + visible).min(total_rows);
 
                         rows.with_untracked(|data| {
+                            // 1a. Row backgrounds & hairline dividers (no per-cell clip needed).
                             for v_idx in first..last {
                                 let data_idx = indices[v_idx];
-                                let Some(row_data) = data.get(data_idx) else {
+                                if data.get(data_idx).is_none() {
                                     continue;
-                                };
+                                }
                                 let ry = body_top + (v_idx as f64) * row_h - y_off;
                                 let row_rect = Rect::from_xywh(rect.x0, ry, rect.width(), row_h);
                                 let is_sel = sel_set.contains(&data_idx);
@@ -348,16 +350,27 @@ impl<T: Clone + 'static> View for Table<T> {
                                     0.0,
                                     t.border.with_alpha(0.45),
                                 );
+                            }
 
-                                let mut cx_x = rect.x0;
-                                for (col_idx, col) in draw_cols.iter().enumerate() {
-                                    let w = widths.get(col_idx).copied().unwrap_or(col.width);
-                                    let cell_rect = Rect::from_xywh(cx_x, ry, w, row_h);
-                                    p.with_clip(cell_rect, 0.0, |p| {
+                            // 1b. Cells batched per column (one clip layer per column instead of
+                            // one per cell, cutting Vello's clip stack by ~10x).
+                            let mut cx_x = rect.x0;
+                            for (col_idx, col) in draw_cols.iter().enumerate() {
+                                let w = widths.get(col_idx).copied().unwrap_or(col.width);
+                                let col_clip = Rect::from_xywh(cx_x, body_top, w, body_h);
+                                p.with_clip(col_clip, 0.0, |p| {
+                                    for v_idx in first..last {
+                                        let data_idx = indices[v_idx];
+                                        let Some(row_data) = data.get(data_idx) else {
+                                            continue;
+                                        };
+                                        let ry = body_top + (v_idx as f64) * row_h - y_off;
+                                        let cell_rect = Rect::from_xywh(cx_x, ry, w, row_h);
+                                        let is_sel = sel_set.contains(&data_idx);
                                         (col.renderer)(p, row_data, cell_rect, is_sel);
-                                    });
-                                    cx_x += w;
-                                }
+                                    }
+                                });
+                                cx_x += w;
                             }
                         });
 
@@ -395,7 +408,11 @@ impl<T: Clone + 'static> View for Table<T> {
                             Some((i, SortDirection::Descending)) if i == col_idx => " ↓",
                             _ => "",
                         };
-                        let label = format!("{}{indicator}", col.title);
+                        let label: Cow<'_, str> = if indicator.is_empty() {
+                            Cow::Borrowed(&col.title)
+                        } else {
+                            Cow::Owned(format!("{}{indicator}", col.title))
+                        };
                         let label_w = p.measure_text(&label, None, &hdr_style).width;
                         let tx = match col.align {
                             CellAlign::Start => hx + 12.0,
@@ -403,9 +420,13 @@ impl<T: Clone + 'static> View for Table<T> {
                             CellAlign::End => (hx + w - label_w - 12.0).max(hx + 6.0),
                         };
                         let ty = rect.y0 + ((header_h - 16.0) * 0.5).max(0.0);
-                        p.with_clip(Rect::from_xywh(hx, rect.y0, w, header_h), 0.0, |p| {
+                        if label_w + 14.0 > w {
+                            p.with_clip(Rect::from_xywh(hx, rect.y0, w, header_h), 0.0, |p| {
+                                p.text(&label, Point::new(tx, ty), &hdr_style);
+                            });
+                        } else {
                             p.text(&label, Point::new(tx, ty), &hdr_style);
-                        });
+                        }
                         if col.resizable {
                             p.fill_rect(
                                 Rect::from_xywh(hx + w - 1.0, rect.y0 + 8.0, 1.0, header_h - 16.0),
@@ -559,7 +580,7 @@ impl<T: Clone + 'static> View for Table<T> {
                                 }
                             }
                         }
-                        PointerKind::Up(PointerButton::Primary) => {
+                        PointerKind::Up(PointerButton::Primary, _) | PointerKind::Cancel => {
                             *ptr_resize.borrow_mut() = None;
                         }
                         _ => {}

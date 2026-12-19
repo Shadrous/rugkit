@@ -11,8 +11,9 @@ authors.workspace = true
 publish.workspace = true
 
 [features]
-default = ["icons"]
+default = ["icons", "images"]
 icons = ["rugkit-widgets/icons"]
+images = ["rugkit-widgets/images"]
 hot-reload = ["rugkit-widgets/hot-reload"]
 
 [dependencies]

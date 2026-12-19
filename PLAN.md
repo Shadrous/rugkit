@@ -30,7 +30,7 @@ Build **rugkit**, a public Rust GUI framework that Rust developers pick over egu
 - **Design language:** rugkit's own signature design language in a **bold/playful** direction: saturated colours, big radii, bouncy and exaggerated motion. Light and dark themes. No glass or backdrop blur.
 - **Motion:** implicit springs by default. Any change to style or layout (size, position, colour, opacity) animates with an interruptible spring that keeps its velocity. A widget opts out with `.animation(none)`. The OS "Reduce Motion" setting is respected.
 - **Theming:** typed design tokens (colours, radii, spacing, type scale, shadows, spring presets) in a reactive Rust struct. Any subtree can override tokens. Widgets also take per-instance modifiers such as `.radius(12).tint(...)`. Every token is animatable: switching light/dark or the accent colour animates.
-- **Typography:** system fonts. SF Pro Rounded for UI text (labels, buttons, headings), regular SF Pro for dense content (Table cells, inputs).
+- **Typography:** system fonts. SF Pro for all UI text (labels, buttons, headings, Table cells, inputs); SF Pro Rounded stays available as an option. Apps may register their own font files; rugkit itself bundles none. (Owner decision 2026-12-18: the rounded default read as childish; the look stays original and professional.)
 - **Icons:** the Lucide icon set (ISC license), bundled.
 
 ### v1 widgets
@@ -111,6 +111,9 @@ Order: vertical slice first. Prove that the "slick" feel works on a few widgets 
   - native menus: `muda`
   - clipboard: `arboard` or the native pasteboard
   - layout: taffy (flexbox + grid)
+  - image decoding: `image` 0.25 (JPEG and PNG only), behind a default-on `images` feature (added 2026-12-18)
+- **Patched vello** (2026-12-18): `vello` and `vello_encoding` 0.12.1 are vendored under `vendor/` with GPU memory patches (`vendor/README.md`), used as real path dependencies (the workspace `vello` dependency points at `vendor/vello`). Not a `[patch.crates-io]`: Cargo ignores a dependency's `[patch]`, so apps outside this workspace would get stock vello. Upstream sizes its scratch buffers for the worst case (about 165 MB per window). The patches are meant for upstream; drop the vendored copies when vello ships an equivalent.
+- **GPU feature:** the shell requests wgpu's `MAPPABLE_PRIMARY_BUFFERS` where the adapter offers it (unified memory, as on Apple silicon), so vello's usage counters are read in place without a copy.
 - **Rust:** edition 2024. MSRV policy is "latest stable minus 2 releases".
 - **Hosting & CI:** GitHub with GitHub Actions macOS (Apple Silicon) runners. Snapshot diffs are uploaded as CI artifacts.
 - **Multi-window API from day one:** the `App`/`Window` API and signal ownership are designed for many windows even if multi-window is cut, so adding it later breaks nothing.
@@ -150,8 +153,8 @@ Order: vertical slice first. Prove that the "slick" feel works on a few widgets 
   - Counter demo while animating, on the base M1 at 1438×1333 physical: 5.2ms average frame, 6.5ms worst. That's within the 8ms budget.
   - Known gaps carried forward:
     - ~~There's no way yet to wake the UI when a signal changes outside an input event (timers, async).~~ Fixed in M2 via `WakeHandle`.
-    - Children are static: no dynamic or keyed lists yet.
-    - Hit-testing ignores scale/lift transforms.
+    - ~~Children are static: no dynamic or keyed lists yet.~~ Resolved by `keyed` children in layout containers. Retained keys preserve widget identity and focus across reordering, while removed keys release their subtrees and owners.
+    - ~~Hit-testing ignores scale/lift transforms.~~ Hit-testing now follows animated frames, scale, lift and scroll clipping.
     - ~~The theme is a fixed constant (reactive tokens are M3).~~ System light/dark + accent are now reactive in M2; full subtree token overrides arrive in M3.
 - **M2: Platform plumbing.** Done (2026-11-26).
   - `rugkit-shell`:
@@ -191,19 +194,86 @@ Order: vertical slice first. Prove that the "slick" feel works on a few widgets 
     - Executor-agnostic `spawn(future)` and `resource(async { ... })` (`Resource<T, E>`, `ResourceState<T, E>`) backed by a small built-in worker thread pool (no `tokio`) delivering results back to the UI thread via `WakeHandle`.
   - `rugkit-cli` (`cargo-rugkit` binary): `cargo rugkit dev` delegates to `dx serve --hotpatch --features hot-reload` when `dioxus-cli` is installed, or runs a built-in `notify` file-watcher loop otherwise, plus `cargo rugkit info`.
   - Tests: 64 tests passing (incl. hot-reload state preservation, async `resource` delivery, and `rugkit-cli` arg parsing & path filtering) + `--features hot-reload` verified against `subsecond 0.8.0-alpha.3`.
-- **M6: Flagship & release.** Done (2026-11-27), ready for crates.io `0.1.0` publish by owner.
+- **M6: Flagship & release.** Feature implementation complete. The macOS developer preview is available from source. The 0.1 release still needs performance verification and owner publication.
   - Flagship personal finance app (`crates/rugkit/examples/finance.rs`, "Minty"): sidebar navigation, animated Canvas spending & cashflow charts with hit-testing, virtualised transactions Table with search/category filter/sort/resize/multi-select, interactive budget sliders & progress bars, Add Transaction form, Import JSON modal, local JSON persistence, transparent titlebar, Light/Dark & accent switching, and `⌘⌥I` inspector.
   - Second flagship app (`crates/rugkit/examples/studio.rs`, "Pulse Studio"): real-time 60/120fps `Canvas` 24-band FFT spectrum & layered Bézier oscilloscope with `HitRegions` hover readouts, interactive 4×8 step sequencer with spring-popping pads and live playhead, Synth & FX rack (`Slider`, `Radio`, `Toggle`, `Select`, `TextInput`), and Track Stems `Table` with custom mini-waveform cells (`docs/screenshots/flagship_studio.png`).
   - **Pivon on Bead** flagship (`crates/rugkit/examples/pivon.rs`) & 38-second 1080p 60fps launch motion video (`docs/demo/rugkit_launch.mp4` via `crates/rugkit/examples/render_promo.rs`): full Bead design language in Dark, Warm Stone Light, and AMOLED finishes; living notch island (Resting, Peek, Summon with in-place options, Thinking, Working, Approvals, Memory Review, Conversation stage) plus History & Settings windows with `?` hint tooltips and a warm low-register ambient score.
-  - Additional examples: `todo.rs` (interactive Todo app) and `hello.rs` (minimal cold-start & binary-size benchmark).
+  - Additional examples include `todo.rs` (interactive Todo app), `keyed_tasks.rs` (editable tasks with key-preserving reordering), and `hello.rs` (minimal cold-start & binary-size benchmark).
   - mdBook guide (`book/`): 8 chapters covering Introduction, Signals, Views/Layout/Table/Canvas, Styling/Theming/RTL, Motion, Async/Resources, Testing/Accessibility, and Hot-Reload/Inspector — verified with `mdbook build book`.
   - Recorded flagship screenshot (`docs/screenshots/flagship_finance.png`) and walkthrough video (`docs/demo/flagship.mp4`) linked in `README.md`.
-  - Performance verification (base M1 Mac, `[profile.release]` with `lto = "thin"`, `strip = "symbols"`, `codegen-units = 1`, capped elevation blur radii):
+  - Initial performance verification (2026-11-27, base M1 Mac, `[profile.release]` with `lto = "thin"`, `strip = "symbols"`, `codegen-units = 1`, capped elevation blur radii):
     - **Hello-world release binary:** `7.9 MB` (target: `< 8 MB`) ✓
     - **Cold start to first frame:** `138.5–145.6 ms` warm OS cache (target: `< 250 ms`) ✓
     - **Flagship finance frame time:** `1.90 ms` CPU, `7.76 ms` GPU average (target: `< 8 ms`) ✓
     - **100k-row Table + 2 animated charts (`canvas_chart`):** `2.15 ms` CPU, `8.35 ms` GPU at 2048×1480 physical on base M1 (to be confirmed on ProMotion 120Hz hardware before 0.1 announcement).
+  - Integrated preview verification (2026-12-01, base M1, 60 Hz, full-LTO release build):
+    - **Hello-world release binary:** `7,272,464 bytes` (7.27 MB, target: `< 8 MB`) ✓
+    - **Cold start to first frame:** `228.4 ms` on first launch of the freshly built executable, then `165.2 ms` and `154.9 ms` (target: `< 250 ms`) ✓ — achieved by deferring full system font discovery (`fontique::CollectionOptions { system_fonts: false }`) until a named family or missing-glyph fallback requires it, loading `SFNSRounded.ttf` directly and `SFNS.ttf`/`SFNSMono.ttf` lazily on first use.
+    - **100k-row Table + 2 animated charts (`canvas_chart`, 15s dark autoplay):** `2.53–3.30 ms` CPU, `2.99–3.57 ms` GPU, `4.19–5.77 ms` worst frame (target: `< 8 ms`) ✓ — achieved via double-buffered Vello render targets (since reduced to one target with no frame-time change; see Memory, 2026-12-18), swapchain acquisition prior to frame sampling, non-blocking hardware `TIMESTAMP_QUERY` GPU timing (eliminating per-frame `device.poll(Wait)` pipeline stalls), native Vello `base_color` background clears, column-batched table clipping, stack-allocated glyph axis coords, and zero-clone tree traversal.
+    - **Flagship `finance` demo (10s):** `2.29–2.89 ms` CPU, `3.04–3.84 ms` GPU, `5.42–6.63 ms` worst frame (target: `< 8 ms`) ✓
+    - An external consumer harness verified multiline Return, modal keyboard isolation, and editing, reordering and deleting a focused keyed row through a confirmation dialog.
   - Remaining owner-only actions: ProMotion 120Hz hardware confirmation, setting `publish = true` and running `cargo publish` with crates.io credentials, and any GitHub org transfer/logo.
+- **Memory and the reference music screen** (2026-12-18). Goal: rugkit within 95% of Slint on the Spinwave reference screen (`spinwave-ui-baseline/SPEC.md`), on the way to a ≤70 MB Spinwave port. Every fix is framework-wide; the example gets no special treatment.
+  - **Root cause.** Upstream vello allocates fixed worst-case GPU scratch ("bump") buffers of about 165 MB per renderer, whatever is on screen, and its buffer pool never frees. The shell also kept two full-window render targets (2 × 16 MB at 2560×1600). On the base M1, `hello` idled at 208 MB and `finance` at 237 MB, almost all of it GPU memory.
+  - **Changes, and why each is general:**
+    - *Adaptive vello scratch buffers* (`vendor/`, see `vendor/README.md`): capacities follow what frames actually use, read back from the GPU without stalling (mapped in place on unified memory, so there's no per-frame copy). A frame that overflows is redrawn at once with bigger buffers. Every rugkit window benefits, and a busy window still grows to what it needs.
+    - *Idle release* (`rugkit-shell`): one second after a window goes idle, its renderer shrinks the buffers to the busiest recent frame and frees its pool. Idle windows still draw nothing.
+    - *One render target* (`rugkit-shell`): the second vello target made no measurable frame-time difference when bisected, so it's gone.
+    - *Background image loading* (`rugkit::images`, `image(ImageRequest::file(..))`): JPEG and PNG files decode and downscale on the worker pool, at the size drawn, into a bounded LRU cache that shares one decoded copy. Any app that shows pictures needs this.
+    - *Widgets any app needs:* `.clip()` on any view; `text(..).elide()` and `Painter::text_elided`; `Painter::draw_image_fit` with `ImageFit`; `ListScroll` and `.hover_background` for `virtual_list`; flat buttons with icons and label size and weight; music-control Lucide icons; file images that take a natural 64×64 size but stretch and fill `zstack` overlays; `App::frame_presented` for timing presented frames.
+    - *Fonts* (owner decision 2026-12-18): `register_font` and `register_font_file` let apps use their own fonts, icon fonts included, by family name; registered files are memory-mapped and shared by every text system. System faces are now memory-mapped too, which takes SF Pro's 7.9 MB out of every app's heap. The default face is SF Pro instead of SF Pro Rounded. Text now gets automatic optical sizing (`opsz` set to the point size, as CoreText and CSS do); before, SF Pro rendered body text with its 28 pt display design. Text layout cache hits no longer allocate. Buttons gained `.leading(view)` and `.label_family(..)`. The reference screen now uses Slint's fonts (Roboto, Google Sans Flex, Material Symbols), as SPEC.md asks.
+    - *Bugs fixed on the way:* a hidden window (minimised, covered, or the display asleep) spun the event loop at 100% CPU, because the shell asked for a new frame straight away whenever the system had no drawable for it; it now waits for the window to become visible (or retries after 100 ms on a timeout), and stays at 0%. This was the busy loop seen after the earlier scroll measurement, whose sample was taken as the display went to sleep. Also: a button's `.border()` was overwritten by its hover binding; the shuffle and repeat icons started later subpaths with relative moves.
+  - **`music_library` example vs. Slint, same sitting** (base M1, display 1280×800 pt, `spinwave-ui-baseline/measure.sh`, 3 runs each: `results/rugkit-music-library-fonts-occlusion.txt` at 11:58, `results/slint-1.19-femtovg-recheck.txt` at 12:17; same fonts on both sides). Gates are the targets set from Slint's recorded baseline; today's Slint numbers are shown alongside.
+
+    | Metric | Slint today | Gate | rugkit | |
+    |---|---|---|---|---|
+    | Idle footprint after 45 s | 120–121 MB | ≤129 MB | 82–84 MB | met |
+    | Peak | 170–174 MB | ≤185 MB | 108–110 MB | met |
+    | Footprint 20 s after scrolling | 120 MB | ≤142 MB | 101 MB | met |
+    | Scroll (300 rows, 10 s) | 59.8 fps, worst 19.8 ms | ≥56.6 fps, worst ≤32 ms | 60.1 fps, worst 18.1 ms | met |
+    | First frame | 346–352 ms (502 ms first launch) | ≤457 ms | 241–261 ms (482 ms first launch of a new binary) | met when warm; the first launch misses by 25 ms, as Slint's own does |
+    | Idle | 0.0% CPU | no redraws or wakeups | 0.0% CPU when idle and 20 s after the scroll | met |
+    | Binary | 18.9 MB | ≤19.9 MB | 8.0 MB (8,033,744 bytes) | met |
+
+    Where rugkit's memory goes at idle: Malloc Small 27 MB (text, tree, decoded thumbnails), IOSurface 26 MB (window drawables), GPU 19 MB (render target and vello buffers). After scrolling, IOSurface rises to 39 MB: the system keeps a third drawable around.
+  - **General apps, before → after** (same sitting, idle footprint after 45 s via `footprint`, `finance` frame times from `FINANCE_DEMO` with `FrameStats`):
+
+    | App | Idle footprint | Peak | Frame times (CPU / GPU / worst) | Binary |
+    |---|---|---|---|---|
+    | `hello` | 207 → 39 MB | 220 → 51 MB | – | 7,255,952 → 7,338,752 bytes |
+    | `finance` | 237 → 60 MB | 255 → 82 MB | 3.2–3.5 / 3.4–3.9 / 4.1–5.0 ms → 3.2–3.4 / 3.7–3.9 / 4.3–5.6 ms | 7,637,008 → 7,719,824 bytes |
+
+    Frame times are unchanged within run-to-run noise (all at 60 fps, worst well under 8 ms).
+  - **Not done, follow-ups.** The `docs/screenshots` images were not re-taken: they still show SF Pro Rounded. On this 800 pt-tall display the example windows (finance, gallery, m0, canvas_chart, studio) are taller than the screen, and the root view's centring wrapper then pushes their tops out of the window. That bug predates this work (the pre-change build does the same) and needs fixing, or a taller display, before new screenshots are useful. The reference screen still lacks text entry in the search pill, menus and images from URLs, and rugkit still has no Windows or Linux shell.
+  - **Screen notes.** The screen's fixed-width parts need 1312 pt, so Slint opens a 1312 pt window that runs past the 1280 pt display; rugkit's window is clamped to 1280 and the last 32 pt are cut off instead. Both windows are also clamped to about 650 pt of content height by this display. Like Slint's, the screen uses Roboto, Google Sans Flex and Material Symbols, loaded at startup; Slint compiles them into its binary, rugkit memory-maps the files.
+- **Ticking windows** (2026-12-19). Target: at most 100 MB and under 1% CPU, both idle and while redrawing once a second (a media app's progress bar). **Memory is met by the two real screens, also after a burst of animation. CPU while ticking is at the limit, with no margin** (0.97–0.99% in the last sitting; readings vary between sittings).
+  - **Changes:**
+    - *Release after a lone frame* (`rugkit-shell`): a frame that follows at least 500 ms without frames frees the vello scratch buffers, and now the render target too, as soon as it's presented. Idle windows free the target as well.
+    - *Image atlas trimming* (`vendor/`): vello's image atlas doubled when a frame's images didn't fit and never shrank, and images that left the screen stayed in it. It now drops them and shrinks whenever scratch is released. Windowless test, 300 thumbnails once and then 30: GPU memory stayed at 70 MB before, returns to 9 MB now. Output is pixel-identical to a fresh renderer's.
+    - *Third drawable* (`rugkit-shell`): after a burst of frames a window kept three drawables for as long as it ticked, because each tick uses the next in turn. A window now may hold a third one only while frames follow each other within 500 ms, and gives it back at the next lone frame or after a second of idling. Lowering the layer's limit freed it only right after the burst, not after a pause, so the shell also changes the surface size by one row and back. It does this before drawing, not just after presenting: in a real-window test, doing it right after presenting made Metal report 11 of 12 frames as dropped, and before drawing none (no blank frame either way).
+    - *Shared compute passes* (`vendor/`): vello's consecutive dispatches now share one compute pass instead of opening one each, which made two Metal command buffers per dispatch. Metal resource lists go from 85 (4.0 MB) to 23 (1.0 MB) while ticking, and from 85–93 to 29 after a burst. Output is pixel-identical.
+    - *Stable image identity* (`rugkit-render`): `ImageData` made a new GPU identity every frame, so every image on screen was uploaded again each frame and filled the atlas with copies. It now keeps one.
+    - *`App::woken`* (`rugkit-shell`): runs on every `WakeHandle` wake and returns whether to draw, so a wake that changes nothing draws nothing. The default returns `true`, as before; `Ui` implements it. The tree also wakes the window once per frame rather than once per signal write.
+    - *`tabular_numbers()`* on `Text` and `TextStyle`: with SF Pro's proportional digits, a ticking label changed width every second and the layout around it animated each time (6.5–10.5% CPU for a window with a single label; 1.2% with tabular digits).
+    - `music_library --playing` reproduces the pattern. Its autoscroll timer now keeps to its 16 ms schedule (SPEC.md): sleeping 16 ms per step only ticked 53 times a second.
+  - **Before → after** (base M1, 1280×800 pt window, foreground; "before" is the 2026-12-18 state):
+
+    | App | State | Footprint | Peak | CPU over 20 s |
+    |---|---|---|---|---|
+    | `music_library` | idle | 68–70 → 53 MB | 87–89 → 82 MB | 0% |
+    | `music_library --playing` | 1 Hz | 105–106 → 76 MB | 109 → 101 MB | 1.04–1.15 → 0.99% |
+    | `music_library --playing --browsing` | 1 Hz, 26 s after a burst of new images | 119–132 → 97 MB (IOSurface 39 → 26 MB) | 139 → 142 MB | 1.12–1.13 → 0.97% |
+    | Spinwave prototype (outside consumer) | idle | 78 → 46 MB | 105 → 75 MB | 0% |
+    | Spinwave prototype | 1 Hz | 116 → 74 MB | 120 → 98 MB | 1.44 → 0.99% |
+    | `hello` | idle | 39 → 32 MB | 51 → 44 MB | 0% |
+    | `finance` | idle | 60 → 44 MB | 82 → 73 MB | 0% |
+
+    "Before" for the `--browsing` row is the state without the third-drawable and shared-pass changes; the burst was measured once or twice per build. A tick can also be sampled while its scratch memory is in use, about 13 MB higher. The prototype's "before" was measured by its own session with another script and older prototype source, so it doesn't compare exactly. The `music_library` scroll is unchanged (60.0–60.1 fps, worst 18.5–18.7 → 18.2–18.5 ms), and `finance` holds 60 fps.
+  - **`finance` frame times, and a doubt about `FrameStats`.** With shared passes `FrameStats` reports higher GPU times for `finance` (worst 3.7–6.6 → 5.7–7.6 ms, in either run order). Timed from the start of the frame until the GPU has finished, the frames are not slower: in two builds that differ only in this change, window averages were 6.4–10.4 → 5.8–9.6 ms and the worst frames 8.6–11.1 → 8.6–10.1 ms. A windowless test paced at 60 Hz agrees (median 6.3 → 5.0–5.3 ms, 38% fewer CPU instructions). The GPU timer therefore seems to under-report: its old readings nearly equal the CPU time, probably because nothing makes its end timestamp wait for the render. The GPU times recorded elsewhere in this file come from that timer and need re-checking once it's fixed.
+  - **The release costs CPU.** In a same-sitting comparison a tick took 17.5 M instructions with it and 13.2 M before, about 0.1 point of CPU, for about 20 MB less. Shared compute passes win back about half (15.1 M). Keeping small pooled buffers didn't reduce that. CPU percentages also vary between sittings (0.6–1.3% for near-identical builds), as macOS picks cores and clock speeds; instruction counts repeat within a few percent.
+  - **The floor.** A bare wgpu window that only clears and presents once a second uses 0.48% CPU (5.6 M instructions). rugkit's 0.5 points on top are split between layout and painting, vello and wgpu encoding, and Metal's queues. While ticking, two 13 MB drawables are the largest GPU share. During a burst a third one and the scratch buffers come on top, so a window passes 100 MB for that time (see the peaks).
+  - **Options for the owner, not done:** redraw only what changed (the one lever that could bring ticking well under 1%, but large: vello has no partial redraw); keep scratch while ticking (0.1 point less CPU, about 15–20 MB more).
+  - **For other apps:** `TextStyle` has a new public field, so code that builds it as a struct literal must set it. `ImageData` equality now means the same size and pixels, and its `Debug` prints only the size. The first frame after a lone frame or an idle spell waits for the GPU once (a checked render).
 
 ## Open questions
 - A logo, and whether to move the repo to a GitHub organisation.

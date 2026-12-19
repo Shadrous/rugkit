@@ -129,6 +129,12 @@ impl Harness {
         self.ui.wants_frame()
     }
 
+    /// Simulates a [`rugkit_shell::WakeHandle`] wake: finishes completed background work and
+    /// returns whether the window would draw a frame for it.
+    pub fn woken(&mut self) -> bool {
+        self.ui.woken()
+    }
+
     /// Returns a fresh snapshot of the accessibility tree.
     pub fn a11y_tree(&mut self) -> A11yTree {
         self.ui
@@ -340,6 +346,52 @@ mod tests {
             m.ctrl = true;
         }
         m
+    }
+
+    #[test]
+    fn a_wake_draws_only_when_something_changed() {
+        let label = signal(String::from("0:01"));
+        let mut h = Harness::new(move || text(move || label.get()));
+        h.settle();
+        assert!(!h.woken(), "a wake with nothing new must not draw");
+        label.set("0:02".into());
+        assert!(h.woken(), "a changed signal must draw");
+        h.settle();
+        label.set_if_changed("0:02".into());
+        assert!(!h.woken(), "an unchanged value must not draw");
+    }
+
+    #[test]
+    fn virtual_list_reports_the_clicked_row_after_scrolling() {
+        let clicked = signal(Vec::<usize>::new());
+        let mut h = Harness::with_size(Size::new(200.0, 200.0), move || {
+            crate::virtual_list(30, 20.0, |_, _, _| {})
+                .on_row_click(move |i| clicked.update(|v| v.push(i)))
+                .width(200.0)
+                .height(200.0)
+        });
+        h.settle();
+        h.click_point(Point::new(50.0, 45.0));
+        // Scroll 100 px down: the same point is now over row (45 + 100) / 20 = 7.
+        h.scroll(Point::new(50.0, 50.0), Vec2::new(0.0, -100.0));
+        h.settle();
+        h.click_point(Point::new(50.0, 45.0));
+        assert_eq!(clicked.get(), vec![2, 7]);
+    }
+
+    #[test]
+    fn virtual_list_ignores_clicks_past_the_last_row() {
+        let clicked = signal(Vec::<usize>::new());
+        let mut h = Harness::with_size(Size::new(200.0, 200.0), move || {
+            crate::virtual_list(3, 20.0, |_, _, _| {})
+                .on_row_click(move |i| clicked.update(|v| v.push(i)))
+                .width(200.0)
+                .height(200.0)
+        });
+        h.settle();
+        h.click_point(Point::new(50.0, 150.0));
+        h.click_point(Point::new(50.0, 30.0));
+        assert_eq!(clicked.get(), vec![1]);
     }
 
     #[test]
@@ -594,6 +646,164 @@ mod tests {
     }
 
     #[test]
+    fn modal_scopes_focus_pointer_scroll_and_accessibility() {
+        use crate::{modal, scroll, text_input, zstack};
+
+        let open = signal(false);
+        let child_open = signal(false);
+        let value = signal(String::from("background"));
+        let clicks = signal(0);
+        let mut h = Harness::new(move || {
+            zstack((
+                scroll(column((
+                    text_input(value).placeholder("Background field"),
+                    button("Open dialog").on_click(move || open.set(true)),
+                    button("Background").on_click(move || clicks.update(|n| *n += 1)),
+                    text("Long background").height(500.0),
+                )))
+                .height(250.0)
+                .draggable(),
+                modal(
+                    open,
+                    column((
+                        button("Open nested").on_click(move || child_open.set(true)),
+                        button("Other option"),
+                        modal(child_open, text("No focusable controls"))
+                            .a11y_label("Nested dialog"),
+                    )),
+                )
+                .a11y_label("Options"),
+            ))
+            .width(650.0)
+            .height(500.0)
+        });
+        let background_field = h.find(Role::TextInput, "Background field").unwrap();
+        let background_button = h.find(Role::Button, "Background").unwrap();
+        let opener = h.find(Role::Button, "Open dialog").unwrap();
+        h.click_label("Open dialog");
+        assert_eq!(h.focused().unwrap().label.as_deref(), Some("Open nested"));
+        assert!(h.find(Role::Button, "Background").is_none());
+        h.press_key_with(
+            Key::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(h.focused().unwrap().label.as_deref(), Some("Other option"));
+        h.press_key(Key::Tab);
+        assert_eq!(h.focused().unwrap().label.as_deref(), Some("Open nested"));
+        h.a11y_click(background_button.id);
+        h.a11y_action(A11yAction::Focus(background_field.id));
+        h.a11y_action(A11yAction::SetValue(
+            background_field.id,
+            "hidden edit".into(),
+        ));
+        assert_eq!(clicks.get_untracked(), 0);
+        assert_eq!(value.get_untracked(), "background");
+        assert_eq!(h.focused().unwrap().label.as_deref(), Some("Open nested"));
+        h.scroll(background_field.bounds.center(), Vec2::new(0.0, -100.0));
+
+        h.press_key(Key::Enter);
+        assert_eq!(h.focused().unwrap().label.as_deref(), Some("Nested dialog"));
+        h.press_key(Key::Tab);
+        assert_eq!(h.focused().unwrap().label.as_deref(), Some("Nested dialog"));
+        assert!(h.find(Role::Button, "Open nested").is_none());
+        h.press_key(Key::Escape);
+        assert_eq!(h.focused().unwrap().label.as_deref(), Some("Open nested"));
+
+        let dialog = h.find(Role::Dialog, "Options").unwrap();
+        h.click_point(Point::new(dialog.bounds.x0 + 14.0, dialog.bounds.y0 + 14.0));
+        assert!(
+            open.get_untracked(),
+            "clicking the card padding keeps it open"
+        );
+        let backdrop = h.ui.tree.with(|t| {
+            let id = t.active_modal.unwrap();
+            t.window_rect(id, t.nodes[id].visual.frame.value()).unwrap()
+        });
+        let outside = Point::new(backdrop.x0 + 8.0, backdrop.y0 + 8.0);
+        h.click_point(outside);
+        assert!(
+            !open.get_untracked(),
+            "backdrop {backdrop:?}, card {:?}",
+            dialog.bounds
+        );
+        assert_eq!(h.focused().unwrap().id, opener.id);
+        assert!(h.take_commands().is_empty());
+        assert_eq!(
+            h.find(Role::TextInput, "Background field").unwrap().bounds,
+            background_field.bounds,
+            "wheel events did not scroll the background",
+        );
+    }
+
+    #[test]
+    fn multiline_edits_by_line_with_pointer_selection_clipboard_and_ime() {
+        let value = signal(String::from("mmmm\ni\nmmmm"));
+        let submitted = signal(String::new());
+        let mut h = Harness::new(move || {
+            text_input(value)
+                .placeholder("Notes")
+                .multiline()
+                .height(115.0)
+                .on_submit(move |v| submitted.set(v))
+        });
+        let field = h.find(Role::TextInput, "Notes").unwrap();
+        assert!(field.multiline);
+        h.a11y_action(A11yAction::Focus(field.id));
+
+        h.press_key(Key::ArrowUp);
+        let second_line = h.ime_state().unwrap().cursor_rect.unwrap();
+        h.press_key(Key::ArrowUp);
+        let first_line = h.ime_state().unwrap().cursor_rect.unwrap();
+        assert!(first_line.y0 < second_line.y0);
+        assert!(
+            first_line.x0 > second_line.x0,
+            "vertical motion preserves its goal column"
+        );
+        h.press_key(Key::Home);
+        h.type_text("A");
+        assert_eq!(value.get_untracked(), "Ammmm\ni\nmmmm");
+        h.press_key(Key::End);
+        h.press_key(Key::Enter);
+        assert_eq!(value.get_untracked(), "Ammmm\n\ni\nmmmm");
+        assert!(submitted.with_untracked(String::is_empty));
+
+        h.ime_preedit("日本", Some((0, 6)));
+        h.press_key(Key::Enter);
+        assert_eq!(value.get_untracked(), "Ammmm\n\ni\nmmmm");
+        h.ime_commit("日本");
+        assert_eq!(value.get_untracked(), "Ammmm\n日本\ni\nmmmm");
+        h.set_clipboard_text("\r\n最終");
+        h.press_key_with(Key::Character("v".into()), cmd());
+        assert_eq!(value.get_untracked(), "Ammmm\n日本\n最終\ni\nmmmm");
+        h.press_key_with(Key::Enter, cmd());
+        assert_eq!(submitted.get_untracked(), value.get_untracked());
+
+        h.press_key_with(Key::Character("a".into()), cmd());
+        h.type_text("first");
+        h.press_key(Key::Enter);
+        h.type_text("second");
+        h.press_key(Key::Home);
+        let start = h.ime_state().unwrap().cursor_rect.unwrap();
+        h.press_key(Key::End);
+        let end = h.ime_state().unwrap().cursor_rect.unwrap();
+        let middle_y = start.center().y;
+        h.send(InputEvent::PointerDown(
+            Point::new(start.x0, middle_y),
+            PointerButton::Primary,
+        ));
+        h.send(InputEvent::PointerMove(Point::new(end.x0 + 2.0, middle_y)));
+        h.send(InputEvent::PointerUp(
+            Point::new(end.x0 + 2.0, middle_y),
+            PointerButton::Primary,
+        ));
+        h.type_text("changed");
+        assert_eq!(value.get_untracked(), "first\nchanged");
+    }
+
+    #[test]
     fn offscreen_snapshot_renders_without_failing() {
         use crate::{SnapshotOutcome, check_snapshot};
 
@@ -781,5 +991,69 @@ mod tests {
             h.step(1.0 / 120.0);
         }
         assert!(h.find(Role::Label, "ready:42").is_some());
+    }
+
+    #[test]
+    fn list_scroll_clamps_and_scrolls_by_fraction() {
+        use crate::{ListScroll, virtual_list};
+
+        let scroll = ListScroll::new();
+        let list_scroll = scroll.clone();
+        let mut h = Harness::with_size(Size::new(300.0, 200.0), move || {
+            virtual_list(100usize, 10.0, |_, _, _| {})
+                .scroll_position(list_scroll)
+                .hover_background(Color::BLACK)
+                .height(100.0)
+        });
+        h.step(1.0 / 60.0);
+        assert_eq!(scroll.max_offset(), Some(900.0));
+        scroll.scroll_to_fraction(0.5);
+        assert_eq!(scroll.offset(), 450.0);
+        scroll.set_offset(5_000.0);
+        assert_eq!(scroll.offset(), 900.0);
+        scroll.set_offset(-1.0);
+        assert_eq!(scroll.offset(), 0.0);
+        // Hovering a row and scrolling still draws.
+        h.send(InputEvent::PointerMove(Point::new(150.0, 100.0)));
+        h.step(1.0 / 60.0);
+    }
+
+    #[test]
+    fn button_keeps_a_custom_border_through_hover() {
+        let red = Color::rgb8(255, 0, 0);
+        let mut h = Harness::with_size(Size::new(300.0, 200.0), move || {
+            button("Outlined").flat().border(1.0, red)
+        });
+        let bounds = h.find(Role::Button, "Outlined").expect("button").bounds;
+        h.send(InputEvent::PointerMove(bounds.center()));
+        h.settle();
+        let border = h.ui.tree.with(|t| {
+            t.nodes
+                .values()
+                .find(|n| n.role == Some(Role::Button))
+                .map(|n| (n.visual.border_width, n.visual.border_color.target()))
+        });
+        assert_eq!(border, Some((1.0, red)));
+    }
+
+    #[cfg(feature = "images")]
+    #[test]
+    fn file_image_has_natural_size_and_fills_overlays() {
+        use crate::images::ImageRequest;
+        use crate::{image, zstack};
+
+        let mut h = Harness::with_size(Size::new(400.0, 300.0), || {
+            column((
+                zstack((
+                    column(()).width(200.0).height(120.0),
+                    image(ImageRequest::file("does-not-exist.png")).a11y_label("cover"),
+                )),
+                row((image(ImageRequest::file("does-not-exist.png")).a11y_label("thumb"),)),
+            ))
+        });
+        let cover = h.by_label("cover").expect("cover").bounds;
+        assert_eq!((cover.width(), cover.height()), (200.0, 120.0));
+        let thumb = h.by_label("thumb").expect("thumb").bounds;
+        assert_eq!((thumb.width(), thumb.height()), (64.0, 64.0));
     }
 }

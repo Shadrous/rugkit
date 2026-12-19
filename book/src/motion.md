@@ -2,6 +2,10 @@
 
 Motion in rugkit is implicit by default. Whenever a reactive property changes — frame size, position, corner radius, background colour, elevation, scale, lift, opacity or focus ring — the retained node retargets its `Animated<T>` spring and **preserves its velocity** when interrupted.
 
+Pointer hit testing follows the visible frame as a spring moves it, including scale, lift, and
+scroll offsets. Canvas pointer callbacks receive the coordinates of the painted canvas, with
+parent transforms accounted for.
+
 ## Spring Presets
 
 - `Spring::BOUNCY` — playful geometry spring (`0.45s`, damping `0.62`), used for layout, size, elevation and scale.

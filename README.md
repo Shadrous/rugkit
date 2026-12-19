@@ -4,7 +4,7 @@
 
 rugkit is a Rust GUI framework built around visual polish and motion: a bold, playful design language, implicit spring animations, soft layered shadows, crisp system text and GPU-accelerated rendering out of the box.
 
-> **Status: 0.1.0 (macOS only for now).** All v1 milestones (M0–M6) are complete on macOS, with a portable core ready for Windows and Linux. See [PLAN.md](PLAN.md) for decisions, scope and performance numbers.
+> **Status: 0.1.0 preview for macOS.** Publishing is disabled in this checkout. Use a local path dependency to build an app with rugkit. See [PLAN.md](PLAN.md) for scope and performance results.
 
 ![Minty, the rugkit flagship personal finance app: sidebar navigation, animated Canvas spending and cashflow charts, virtualised transactions Table, budget forms and local JSON persistence](docs/screenshots/flagship_finance.png)
 
@@ -15,28 +15,32 @@ rugkit is a Rust GUI framework built around visual polish and motion: a bold, pl
 ## What works today
 - **Windowing & multi-window:** GPU-rendered frame loop (`winit` + `wgpu`/Metal + `vello`), multi-window with shared signals (`run_windows`), transparent macOS titlebar with draggable regions, native macOS menu bars (`muda`), system clipboard (`arboard`), and on-demand redraws (idle windows draw nothing).
 - **`Painter`:** rounded rectangles, circles, vector `Path`s (with SVG `d` parsing), strokes, linear gradients, layered soft shadows, rounded clipping, opacity layers, RGBA8 `ImageData`, and headless GPU `OffscreenRenderer`.
-- **Typography:** system fonts shaped by `parley` — SF Pro Rounded for UI text and SF Pro for dense content (never bundled), with variable weights and layout caching.
+- **Typography:** the system UI face (SF Pro on macOS, never bundled) shaped by `parley`, with variable weights and layout caching. Apps can register their own font files (`register_font_file`, `register_font`), icon fonts included.
 - **Fine-grained signals:** `Copy` `signal`, `memo`, `effect`, `Tracker` and `Owner` with glitch-free push-pull propagation, batching, and automatic event-loop waking via `WakeHandle`.
-- **Core widget set:** `text`, `button`, `text_input` (single-line & multiline with CJK IME + clipboard), `checkbox`, `toggle`, `slider`, `radio`, `select`, `tabs`, `scroll`, `virtual_list` (100k+ rows), `table` (100k+ virtualised rows, sticky header, sort, column resize, single & multi-row selection, custom cell renderers), `canvas` (reactive `Painter` with automatic signal tracking & `HitRegions`), `image`, `icon` (bundled Lucide icons behind default-on `icons` feature), `modal`, `popover`, `tooltip`, `row`, `column`, `grid`, `zstack`.
+- **Core widget set:** `text`, `button`, `text_input` (single-line & multiline editing with CJK IME + clipboard), `checkbox`, `toggle`, `slider`, `radio`, `select`, `tabs`, `scroll`, `virtual_list` (100k+ rows), `table` (100k+ virtualised rows, sticky header, sort, column resize, single & multi-row selection, custom cell renderers), `canvas` (reactive `Painter` with automatic signal tracking & `HitRegions`), `image` (pixel data, or JPEG/PNG files decoded in the background into a shared cache, behind the default-on `images` feature), `icon` (bundled Lucide icons behind default-on `icons` feature), `modal` (with focus isolation and restoration), `popover`, `tooltip`, `row`, `column`, `grid`, `zstack`.
+- **Keyed children:** `column(keyed(...))` and other layout containers can add, remove, and reorder full widget views while preserving the focus and state of retained rows.
 - **Theming, motion & RTL:** typed design tokens (`Theme`, `Radii`, `Spacing`, `TypeScale`) with reactive macOS Light/Dark + accent tracking, subtree overrides (`theme_scope`), RTL layout mirroring (`direction_scope`), and implicit interruptible springs respecting macOS Reduce Motion.
 - **Async:** executor-agnostic `spawn(future)` and `resource(async { ... })` on a small built-in worker pool (no `tokio` dependency).
 - **Dev tooling & testing:** `⌘⌥I` in-app inspector (layout bounds, slow-mo, live theme switching, frame stats), `cargo rugkit dev` hot-reload CLI (`subsecond` + `notify` watcher) keeping signal state across view patches, AccessKit/VoiceOver bridge, headless `Harness` test API, and non-blocking offscreen pixel snapshots.
 - **Guide:** full mdBook guide in [book/](book/src/SUMMARY.md) (`mdbook serve book`).
 
-## Try it
+## Quick start
 
-Requires macOS and Rust 1.98 or newer.
+With macOS and Rust 1.98 or newer, open a terminal in the directory containing your `rugs/` checkout and create a sibling project.
 
 ```bash
-cargo run --release --example pivon         # Flagship: Pivon on Bead (notch island, history, settings, Dark/Light/AMOLED)
-cargo run --release --example finance       # Flagship: Minty personal finance app
-cargo run --release --example studio        # Flagship: Pulse Studio creative workstation
-cargo run --release --example canvas_chart  # Animated Canvas charts + 100k-row Table
-cargo run --release --example gallery       # Full widget gallery (Light & Dark)
-cargo run --release --example todo          # Interactive Todo app
-cargo run --release --example counter       # Counter with springs, IME, AccessKit & menus
-cargo run --release --example render_promo  # Render the 1080p 60fps Pivon launch video via OffscreenRenderer
+cargo new rugkit-counter
+cd rugkit-counter
 ```
+
+Update the `[dependencies]` section in `Cargo.toml` to use the local rugkit facade. If your checkout has a different name or location, adjust the path to its `crates/rugkit` directory.
+
+```toml
+[dependencies]
+rugkit = { path = "../rugs/crates/rugkit" }
+```
+
+Replace `src/main.rs` with this counter.
 
 ```rust
 use rugkit::prelude::*;
@@ -45,12 +49,37 @@ fn main() -> Result<(), rugkit::Error> {
     rugkit::launch(WindowOptions::default(), || {
         let count = signal(0);
         column((
-            text(move || count.get().to_string()).size(64.0).weight(FontWeight::BLACK),
+            text(move || count.get().to_string())
+                .size(64.0)
+                .weight(FontWeight::BLACK),
             button("Add one").on_click(move || count.update(|c| *c += 1)),
         ))
         .gap(16.0)
     })
 }
+```
+
+Run the app from `rugkit-counter/`.
+
+```bash
+cargo run --release
+```
+
+## Run the examples
+
+From the rugkit checkout, run an example on macOS with Rust 1.98 or newer.
+
+```bash
+cargo run --release --example pivon         # Flagship: Pivon on Bead (notch island, history, settings, Dark/Light/AMOLED)
+cargo run --release --example finance       # Flagship: Minty personal finance app
+cargo run --release --example studio        # Flagship: Pulse Studio creative workstation
+cargo run --release --example canvas_chart  # Animated Canvas charts + 100k-row Table
+cargo run --release --example music_library # Music player screen: covers loaded in the background, 300-row list
+cargo run --release --example gallery       # Full widget gallery (Light & Dark)
+cargo run --release --example todo          # Interactive Todo app
+cargo run --release --example keyed_tasks   # Editable task list with focus-preserving reordering
+cargo run --release --example counter       # Counter with springs, IME, AccessKit & menus
+cargo run --release --example render_promo  # Render the 1080p 60fps Pivon launch video via OffscreenRenderer
 ```
 
 ## Contributing

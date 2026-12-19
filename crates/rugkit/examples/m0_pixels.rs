@@ -1,4 +1,4 @@
-//! M0 demo: rounded shapes, layered soft shadows, gradients, crisp SF Pro Rounded text, a
+//! M0 demo: rounded shapes, layered soft shadows, gradients, crisp SF Pro text, a
 //! moving element and live frame stats.
 //!
 //! ```bash
@@ -40,7 +40,7 @@ const ACCENTS: [Accent; 3] = [
         from: Color::from_hex(0x00BFA6),
         to: Color::from_hex(0x45DD8E),
         title: "Crisp text",
-        body: "SF Pro Rounded for UI, SF Pro for dense content, shaped by parley and rendered on the GPU by vello.",
+        body: "System SF Pro at every weight, shaped by parley and rendered on the GPU by vello.",
     },
 ];
 

@@ -6,7 +6,9 @@ use vello::peniko::{BlendMode, Fill};
 
 use crate::path::round_stroke;
 use crate::text::TextSystem;
-use crate::{Brush, ImageData, Path, Point, Rect, Shadow, Size, TextStyle, Transform};
+use crate::{
+    Brush, Color, ImageData, ImageFit, Path, Point, Rect, Shadow, Size, TextStyle, Transform,
+};
 
 /// Records one frame's drawing. Get one from [`Canvas::begin_frame`].
 ///
@@ -15,6 +17,7 @@ use crate::{Brush, ImageData, Path, Point, Rect, Shadow, Size, TextStyle, Transf
 pub struct Painter<'a> {
     scene: &'a mut Scene,
     text: &'a mut TextSystem,
+    clear_color: &'a mut Option<Color>,
     scale: f64,
     /// The user transform (logical pixels), applied before the DPI scale.
     user: Affine,
@@ -32,6 +35,11 @@ impl Painter<'_> {
     /// Physical pixels per logical pixel (2.0 on Retina displays).
     pub fn scale(&self) -> f64 {
         self.scale
+    }
+
+    /// Overrides the frame's base clear colour without rasterising a full-window rectangle.
+    pub fn set_clear_color(&mut self, color: Color) {
+        *self.clear_color = Some(color);
     }
 
     fn transform(&self) -> Affine {
@@ -169,14 +177,47 @@ impl Painter<'_> {
         }
     }
 
+    /// Draws an [`ImageData`] into `rect` as `fit` says, clipped to `rect` rounded by `radius`.
+    ///
+    /// [`ImageFit::Cover`] fills the whole box and crops the overflow, which is how album art
+    /// and avatars are usually shown. Decode images near the size they're drawn at (see the
+    /// image loader in `rugkit-widgets`) so the GPU doesn't sample a much larger bitmap.
+    pub fn draw_image_fit(&mut self, rect: Rect, radius: f64, image: &ImageData, fit: ImageFit) {
+        if image.width() == 0 || image.height() == 0 || rect.width() <= 0.0 || rect.height() <= 0.0
+        {
+            return;
+        }
+        let size = Size::new(f64::from(image.width()), f64::from(image.height()));
+        let placed = fit.place(size, rect);
+        let overflows = placed.x0 < rect.x0 - 1e-6
+            || placed.y0 < rect.y0 - 1e-6
+            || placed.x1 > rect.x1 + 1e-6
+            || placed.y1 > rect.y1 + 1e-6;
+        if overflows {
+            self.with_clip(rect, radius, |p| p.draw_image(placed, 0.0, image));
+        } else {
+            self.draw_image(placed, radius, image);
+        }
+    }
+
     /// Draws the soft shadow that a rounded rectangle at `rect` would cast.
     ///
     /// Draw shadows before the shape that casts them.
     pub fn shadow(&mut self, rect: Rect, radius: f64, shadow: &Shadow) {
+        if shadow.color.a <= 0.001 {
+            return;
+        }
         let rect = rect.inset(-shadow.spread).translate(shadow.offset);
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
         let radius = clamp_radius(rect, radius + shadow.spread);
         // CSS-style blur radius is about two standard deviations of the gaussian.
         let std_dev = (shadow.blur * 0.5).max(0.0);
+        if std_dev <= 0.25 {
+            self.fill_rect(rect, radius, shadow.color);
+            return;
+        }
         self.scene.draw_blurred_rounded_rect(
             self.transform(),
             rect.to_kurbo(),
@@ -204,6 +245,54 @@ impl Painter<'_> {
         self.draw_text(text, origin, Some(max_width), style)
     }
 
+    /// Draws `text` on one line, cut short with an ellipsis (`…`) if it's wider than
+    /// `max_width`, with its top-left corner at `origin`. Returns the size it took up.
+    ///
+    /// Use it for titles and labels in fixed-width rows, where wrapping would break the
+    /// layout.
+    pub fn text_elided(
+        &mut self,
+        text: &str,
+        origin: Point,
+        max_width: f64,
+        style: &TextStyle,
+    ) -> Size {
+        let elided = self.elide(text, max_width, style);
+        self.draw_text(&elided, origin, None, style)
+    }
+
+    /// Returns `text`, or the longest prefix of it plus `…` that fits in `max_width` logical
+    /// pixels on one line.
+    pub fn elide<'t>(
+        &mut self,
+        text: &'t str,
+        max_width: f64,
+        style: &TextStyle,
+    ) -> std::borrow::Cow<'t, str> {
+        let full = self.measure_text(text, None, style).width;
+        if full <= max_width + 0.5 {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        const ELLIPSIS: &str = "…";
+        let room = max_width - self.measure_text(ELLIPSIS, None, style).width;
+        if room <= 0.0 {
+            return std::borrow::Cow::Borrowed(if max_width > 0.0 { ELLIPSIS } else { "" });
+        }
+        let mut end = self.text_byte_for_x(text, room, style).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        // The hit test rounds to the nearest caret; step back until the prefix fits.
+        loop {
+            let prefix = text[..end].trim_end();
+            let w = self.measure_text(prefix, None, style).width;
+            if w <= room + 0.5 || end == 0 {
+                return std::borrow::Cow::Owned(format!("{prefix}{ELLIPSIS}"));
+            }
+            end = text[..end].char_indices().last().map_or(0, |(i, _)| i);
+        }
+    }
+
     /// Measures `text` without drawing it.
     pub fn measure_text(&mut self, text: &str, max_width: Option<f64>, style: &TextStyle) -> Size {
         let scale = self.scale;
@@ -214,36 +303,16 @@ impl Painter<'_> {
     /// Returns the horizontal offset in logical pixels of the UTF-8 byte index `byte_index`
     /// in a single line of `text`.
     ///
-    /// If `byte_index` is past the end or falls inside a multi-byte character, it is clamped
-    /// to the nearest valid character boundary.
+    /// A byte index inside a grapheme uses that grapheme's caret position. An index past
+    /// the end uses the end of the line.
     pub fn text_x_for_byte(&mut self, text: &str, byte_index: usize, style: &TextStyle) -> f64 {
-        let clamped = clamp_char_boundary(text, byte_index);
-        if clamped == 0 {
-            return 0.0;
-        }
-        self.measure_text(&text[..clamped], None, style).width
+        self.text
+            .text_x_for_byte(text, byte_index, style, self.scale)
     }
 
-    /// Returns the UTF-8 character boundary in `text` whose horizontal offset is closest to
-    /// `x` logical pixels from the start of the line.
+    /// Returns the UTF-8 byte offset at `x` logical pixels in a shaped single line.
     pub fn text_byte_for_x(&mut self, text: &str, x: f64, style: &TextStyle) -> usize {
-        if x <= 0.0 || text.is_empty() {
-            return 0;
-        }
-        let mut best_idx = 0;
-        let mut best_dist = x.abs();
-        for (idx, ch) in text.char_indices() {
-            let end = idx + ch.len_utf8();
-            let w = self.measure_text(&text[..end], None, style).width;
-            let dist = (w - x).abs();
-            if dist <= best_dist {
-                best_dist = dist;
-                best_idx = end;
-            } else if w > x {
-                break;
-            }
-        }
-        best_idx
+        self.text.text_byte_for_x(text, x, style, self.scale)
     }
 
     fn draw_text(
@@ -260,6 +329,8 @@ impl Painter<'_> {
         let snapped = Affine::translate(((origin.x * scale).round(), (origin.y * scale).round()));
         let transform = Affine::scale(scale) * self.user * Affine::scale(1.0 / scale) * snapped;
         let color = style.color.to_peniko();
+        let mut stack_coords = [0i16; 8];
+        let mut heap_coords = Vec::new();
         for line in layout.lines() {
             for item in line.items() {
                 let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item else {
@@ -270,18 +341,24 @@ impl Painter<'_> {
                     .synthesis()
                     .skew()
                     .map(|deg| Affine::skew(f64::from(deg).to_radians().tan(), 0.0));
-                // Variable-font axis positions (e.g. weight). Usually a handful of values.
-                let coords: Vec<i16> = run
-                    .normalized_coords()
-                    .iter()
-                    .map(|c| c.to_bits())
-                    .collect();
+                // Variable-font axis positions (e.g. weight). Avoid heap allocation in the common case.
+                let raw_coords = run.normalized_coords();
+                let coords: &[i16] = if raw_coords.len() <= stack_coords.len() {
+                    for (dst, src) in stack_coords.iter_mut().zip(raw_coords.iter()) {
+                        *dst = src.to_bits();
+                    }
+                    &stack_coords[..raw_coords.len()]
+                } else {
+                    heap_coords.clear();
+                    heap_coords.extend(raw_coords.iter().map(|c| c.to_bits()));
+                    &heap_coords
+                };
                 self.scene
                     .draw_glyphs(run.font())
                     .font_size(run.font_size())
                     .transform(transform)
                     .glyph_transform(skew)
-                    .normalized_coords(&coords)
+                    .normalized_coords(coords)
                     .brush(color)
                     .draw(
                         Fill::NonZero,
@@ -295,14 +372,6 @@ impl Painter<'_> {
         }
         layout_size(layout, scale)
     }
-}
-
-fn clamp_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
 }
 
 fn layout_size(layout: &parley::Layout<()>, scale: f64) -> Size {
@@ -330,6 +399,7 @@ fn rounded(rect: Rect, radius: f64) -> RoundedRect {
 pub struct Canvas {
     scene: Scene,
     text: TextSystem,
+    clear_color: Option<Color>,
 }
 
 impl std::fmt::Debug for Canvas {
@@ -351,12 +421,19 @@ impl Canvas {
     pub fn begin_frame(&mut self, scale: f64) -> Painter<'_> {
         self.scene.reset();
         self.text.begin_frame();
+        self.clear_color = None;
         Painter {
             scene: &mut self.scene,
             text: &mut self.text,
+            clear_color: &mut self.clear_color,
             scale,
             user: Affine::IDENTITY,
         }
+    }
+
+    /// Returns the clear colour set by [`Painter::set_clear_color`] during the last frame, if any.
+    pub fn clear_color(&self) -> Option<Color> {
+        self.clear_color
     }
 
     /// The recorded scene, for the renderer. Internal integration API; see [`crate::backend`].

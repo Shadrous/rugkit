@@ -12,6 +12,7 @@ use rugkit_shell::{
 use slotmap::{Key, KeyData, SlotMap};
 
 use crate::motion::{Animated, Motion};
+use crate::text_input::{TextInputState, text_input_inner};
 use crate::theme::theme;
 
 slotmap::new_key_type! {
@@ -34,201 +35,14 @@ impl NodeId {
 /// Root window accessibility ID (slotmap keys are never 0).
 pub(crate) const WINDOW_A11Y_ID: A11yId = A11yId(0);
 
-/// State for an editable single-line text input node.
-pub(crate) struct TextInputState {
-    pub value: Signal<String>,
-    pub placeholder: String,
-    pub style: TextStyle,
-    /// Caret position as a UTF-8 byte offset into `value`.
-    pub cursor: usize,
-    /// Selection anchor as a UTF-8 byte offset into `value`.
-    pub anchor: usize,
-    /// Active IME composition text and optional highlighted clause byte range.
-    pub preedit: Option<(String, Option<(usize, usize)>)>,
-    pub on_submit: Option<Rc<dyn Fn(String)>>,
-    /// Caret rectangle in logical window coordinates (updated on paint).
-    pub cursor_rect: Rect,
-    /// Horizontal scroll offset in logical pixels.
-    pub scroll_x: f64,
-}
-
-impl TextInputState {
-    pub fn selection(&self, text: &str) -> (usize, usize) {
-        let c = clamp_boundary(text, self.cursor);
-        let a = clamp_boundary(text, self.anchor);
-        (a.min(c), a.max(c))
-    }
-
-    pub fn selected_text(&self) -> String {
-        self.value.with_untracked(|text| {
-            let (s, e) = self.selection(text);
-            text[s..e].to_owned()
-        })
-    }
-
-    pub fn insert_text(&mut self, insert: &str) {
-        let mut next_cursor = 0;
-        self.value.update(|text| {
-            let (s, e) = self.selection(text);
-            text.replace_range(s..e, insert);
-            next_cursor = s + insert.len();
-        });
-        self.cursor = next_cursor;
-        self.anchor = next_cursor;
-    }
-
-    pub fn set_value(&mut self, new_value: String) {
-        let len = new_value.len();
-        self.value.set(new_value);
-        self.cursor = len;
-        self.anchor = len;
-        self.preedit = None;
-    }
-
-    pub fn backspace(&mut self) {
-        let mut next_cursor = self.cursor;
-        self.value.update(|text| {
-            let (s, e) = self.selection(text);
-            if s != e {
-                text.replace_range(s..e, "");
-                next_cursor = s;
-            } else if s > 0 {
-                let prev = prev_char_boundary(text, s);
-                text.replace_range(prev..s, "");
-                next_cursor = prev;
-            }
-        });
-        self.cursor = next_cursor;
-        self.anchor = next_cursor;
-    }
-
-    pub fn delete_forward(&mut self) {
-        let mut next_cursor = self.cursor;
-        self.value.update(|text| {
-            let (s, e) = self.selection(text);
-            if s != e {
-                text.replace_range(s..e, "");
-                next_cursor = s;
-            } else if e < text.len() {
-                let next = next_char_boundary(text, e);
-                text.replace_range(e..next, "");
-                next_cursor = e;
-            }
-        });
-        self.cursor = next_cursor;
-        self.anchor = next_cursor;
-    }
-
-    pub fn move_left(&mut self, extend: bool) {
-        let (cursor, anchor) = self.value.with_untracked(|text| {
-            let (s, e) = self.selection(text);
-            if !extend && s != e {
-                (s, s)
-            } else {
-                let c = prev_char_boundary(text, clamp_boundary(text, self.cursor));
-                (
-                    c,
-                    if extend {
-                        clamp_boundary(text, self.anchor)
-                    } else {
-                        c
-                    },
-                )
-            }
-        });
-        self.cursor = cursor;
-        self.anchor = anchor;
-    }
-
-    pub fn move_right(&mut self, extend: bool) {
-        let (cursor, anchor) = self.value.with_untracked(|text| {
-            let (s, e) = self.selection(text);
-            if !extend && s != e {
-                (e, e)
-            } else {
-                let c = next_char_boundary(text, clamp_boundary(text, self.cursor));
-                (
-                    c,
-                    if extend {
-                        clamp_boundary(text, self.anchor)
-                    } else {
-                        c
-                    },
-                )
-            }
-        });
-        self.cursor = cursor;
-        self.anchor = anchor;
-    }
-
-    pub fn move_home(&mut self, extend: bool) {
-        let anchor = if extend {
-            self.value
-                .with_untracked(|t| clamp_boundary(t, self.anchor))
-        } else {
-            0
-        };
-        self.cursor = 0;
-        self.anchor = anchor;
-    }
-
-    pub fn move_end(&mut self, extend: bool) {
-        let (len, anchor) = self.value.with_untracked(|t| {
-            let len = t.len();
-            (
-                len,
-                if extend {
-                    clamp_boundary(t, self.anchor)
-                } else {
-                    len
-                },
-            )
-        });
-        self.cursor = len;
-        self.anchor = anchor;
-    }
-
-    pub fn select_all(&mut self) {
-        let len = self.value.with_untracked(String::len);
-        self.anchor = 0;
-        self.cursor = len;
-    }
-}
-
-fn clamp_boundary(text: &str, mut idx: usize) -> usize {
-    idx = idx.min(text.len());
-    while idx > 0 && !text.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn prev_char_boundary(text: &str, idx: usize) -> usize {
-    let idx = clamp_boundary(text, idx);
-    if idx == 0 {
-        return 0;
-    }
-    text[..idx].char_indices().next_back().map_or(0, |(i, _)| i)
-}
-
-fn next_char_boundary(text: &str, idx: usize) -> usize {
-    let idx = clamp_boundary(text, idx);
-    if idx >= text.len() {
-        return text.len();
-    }
-    text[idx..]
-        .chars()
-        .next()
-        .map_or(text.len(), |c| idx + c.len_utf8())
-}
-
 /// Pointer event kind delivered to rich interactive widgets (`Canvas`, `Table`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PointerKind {
     Move,
     Down(PointerButton),
-    Up(PointerButton),
+    Up(PointerButton, bool),
     Leave,
+    Cancel,
 }
 
 /// Custom draw callback for icons, images, checkboxes, toggles, sliders, canvas and tables.
@@ -243,9 +57,17 @@ pub(crate) type NumericGetter = Rc<dyn Fn() -> (f64, f64, f64)>;
 /// What a node draws besides its box.
 pub(crate) enum Content {
     None,
-    Text { text: String, style: TextStyle },
+    Text {
+        text: String,
+        style: TextStyle,
+        /// One line, cut short with `…` when wider than the frame.
+        elide: bool,
+    },
     TextInput(TextInputState),
     Custom(CustomPaint),
+    /// Custom-painted leaf with a natural `(width, height)`, used for any dimension its
+    /// style leaves `Auto`; it still stretches and grows like any other leaf.
+    Sized(CustomPaint, (f64, f64)),
 }
 
 /// Pointer and keyboard interaction state for interactive nodes.
@@ -310,6 +132,7 @@ pub(crate) struct Node {
     pub layout: LayoutId,
     pub style: LayoutStyle,
     pub children: Vec<NodeId>,
+    pub parent: Option<NodeId>,
     pub content: Content,
     pub visual: Visual,
     /// Whether this node has been through layout once (until then, values snap).
@@ -325,10 +148,13 @@ pub(crate) struct Node {
     pub a11y_numeric: Option<NumericGetter>,
     /// Whether pressing on this node (when not hitting an interactive child) drags the window.
     pub draggable: bool,
+    pub modal_backdrop: bool,
     /// Whether this widget is disabled (blocks interaction and dims visually).
     pub disabled: bool,
     /// Whether children are clipped to this node's frame (used by scroll containers).
     pub clip_content: bool,
+    /// Whether content and children are clipped to the rounded frame (`.clip()`).
+    pub clip: bool,
     /// Maximum vertical scroll extent in logical pixels.
     pub scroll_max: f64,
     /// Optional hover tooltip text.
@@ -336,6 +162,20 @@ pub(crate) struct Node {
 }
 
 impl Node {
+    fn transform(&self) -> Transform {
+        let visual = &self.visual;
+        Transform::scale_about(visual.scale.value(), visual.frame.value().center())
+            .then(Transform::translate(Vec2::new(0.0, visual.lift.value())))
+    }
+
+    fn child_transform(&self) -> Transform {
+        if self.clip_content {
+            Transform::translate(Vec2::new(0.0, -self.visual.scroll_y.value()))
+        } else {
+            Transform::IDENTITY
+        }
+    }
+
     /// Animates `anim` to `value`, or snaps if the node hasn't been shown yet.
     pub fn animate<T: crate::motion::Animatable>(laid_out: bool, anim: &mut Animated<T>, value: T) {
         if laid_out {
@@ -350,6 +190,8 @@ pub(crate) struct Tree {
     pub nodes: SlotMap<NodeId, Node>,
     pub layout: LayoutTree,
     pub root: Option<NodeId>,
+    pub active_modal: Option<NodeId>,
+    pub has_modal: bool,
     pub needs_layout: bool,
     /// Something changed since the last frame.
     pub needs_frame: bool,
@@ -363,15 +205,20 @@ impl Tree {
             nodes: SlotMap::with_key(),
             layout: LayoutTree::new(),
             root: None,
+            active_modal: None,
+            has_modal: false,
             needs_layout: true,
             needs_frame: true,
             waker: None,
         }
     }
 
-    /// Marks the tree dirty and wakes the event loop if attached.
+    /// Marks the tree dirty and wakes the event loop if attached. Only the first mark since the
+    /// last frame wakes it: that wake already brings the frame the later ones need.
     pub fn mark_needs_frame(&mut self) {
-        self.needs_frame = true;
+        if std::mem::replace(&mut self.needs_frame, true) {
+            return;
+        }
         if let Some(waker) = &self.waker {
             waker.wake();
         }
@@ -382,12 +229,17 @@ impl Tree {
         self.nodes.clear();
         self.layout = LayoutTree::new();
         self.root = None;
+        self.active_modal = None;
+        self.has_modal = false;
         self.needs_layout = true;
         self.needs_frame = true;
     }
 
     pub fn add(&mut self, style: LayoutStyle, content: Content) -> NodeId {
-        let measured = matches!(content, Content::Text { .. } | Content::TextInput(_));
+        let measured = matches!(
+            content,
+            Content::Text { .. } | Content::TextInput(_) | Content::Sized(..)
+        );
         self.nodes.insert_with_key(|id| {
             let layout = if measured {
                 self.layout.add_leaf(style, id.data().as_ffi())
@@ -398,6 +250,7 @@ impl Tree {
                 layout,
                 style,
                 children: Vec::new(),
+                parent: None,
                 content,
                 visual: Visual::default(),
                 laid_out: false,
@@ -407,8 +260,10 @@ impl Tree {
                 a11y_checked: None,
                 a11y_numeric: None,
                 draggable: false,
+                modal_backdrop: false,
                 disabled: false,
                 clip_content: false,
+                clip: false,
                 scroll_max: 0.0,
                 tooltip: None,
             }
@@ -420,8 +275,30 @@ impl Tree {
             children.iter().map(|c| self.nodes[*c].layout).collect();
         self.layout
             .set_children(self.nodes[parent].layout, &layout_children);
+        let previous = std::mem::take(&mut self.nodes[parent].children);
+        for child in previous {
+            if let Some(node) = self.nodes.get_mut(child)
+                && node.parent == Some(parent)
+            {
+                node.parent = None;
+            }
+        }
+        for &child in &children {
+            self.nodes[child].parent = Some(parent);
+        }
         self.nodes[parent].children = children;
         self.needs_layout = true;
+    }
+
+    /// Removes a detached subtree from layout and returns its nodes to drop outside the borrow.
+    pub fn remove_subtree(&mut self, id: NodeId, removed: &mut Vec<Node>) {
+        if let Some(node) = self.nodes.remove(id) {
+            self.layout.remove(node.layout);
+            for &child in &node.children {
+                self.remove_subtree(child, removed);
+            }
+            removed.push(node);
+        }
     }
 
     /// Changes a node's layout style.
@@ -462,7 +339,20 @@ impl Tree {
             |key, known, avail_w| {
                 let id = NodeId::from(KeyData::from_ffi(key));
                 match nodes.get(id).map(|n| &n.content) {
-                    Some(Content::Text { text, style }) => {
+                    Some(Content::Text {
+                        text,
+                        style,
+                        elide: true,
+                    }) => {
+                        // Natural width, but free to shrink: the overflow is elided.
+                        let s = painter.measure_text(text, None, style);
+                        let w = avail_w.map_or(s.width, |a| s.width.min(a));
+                        (
+                            known.0.unwrap_or(w.ceil()),
+                            known.1.unwrap_or(s.height.ceil()),
+                        )
+                    }
+                    Some(Content::Text { text, style, .. }) => {
                         let max = known.0.or(avail_w);
                         let s = painter.measure_text(text, max, style);
                         (
@@ -474,6 +364,9 @@ impl Tree {
                         let line_h = f64::from(state.style.size * state.style.line_height).ceil();
                         (known.0.unwrap_or(240.0), known.1.unwrap_or(line_h))
                     }
+                    Some(Content::Sized(_, (w, h))) => {
+                        (known.0.unwrap_or(*w), known.1.unwrap_or(*h))
+                    }
                     _ => (0.0, 0.0),
                 }
             },
@@ -483,6 +376,9 @@ impl Tree {
     }
 
     fn place(&mut self, id: NodeId, parent_origin: Point) {
+        if self.nodes[id].style.hidden {
+            return;
+        }
         let r = self.layout.rect(self.nodes[id].layout);
         let frame = Rect::from_xywh(
             parent_origin.x + r.x,
@@ -491,7 +387,11 @@ impl Tree {
             r.height,
         );
         let node = &mut self.nodes[id];
-        Node::animate(node.laid_out, &mut node.visual.frame, frame);
+        Node::animate(
+            node.laid_out && !node.modal_backdrop,
+            &mut node.visual.frame,
+            frame,
+        );
         node.laid_out = true;
         let children = node.children.clone();
         let clip_content = node.clip_content;
@@ -501,9 +401,9 @@ impl Tree {
         if clip_content {
             let mut max_bottom = frame.y0;
             for &child in &children {
-                let b = self.nodes[child].visual.frame.target().y1;
-                if b > max_bottom {
-                    max_bottom = b;
+                let child = &self.nodes[child];
+                if !child.style.hidden {
+                    max_bottom = max_bottom.max(child.visual.frame.target().y1);
                 }
             }
             let node = &mut self.nodes[id];
@@ -568,13 +468,12 @@ impl Tree {
             clip_content,
             scroll_y,
             scroll_max,
-            children,
+            child_count,
         ) = {
             let node = &self.nodes[id];
             let v = &node.visual;
             let frame = v.frame.value();
-            let transform = Transform::scale_about(v.scale.value(), frame.center())
-                .then(Transform::translate(Vec2::new(0.0, v.lift.value())));
+            let transform = node.transform();
             (
                 frame,
                 transform,
@@ -591,9 +490,10 @@ impl Tree {
                 node.clip_content,
                 v.scroll_y.value(),
                 node.scroll_max,
-                node.children.clone(),
+                node.children.len(),
             )
         };
+        let clip = self.nodes[id].clip;
         let effective_opacity = if disabled { opacity * 0.48 } else { opacity };
         if effective_opacity <= 0.005 {
             return;
@@ -637,181 +537,74 @@ impl Tree {
                     );
                 }
 
-                let is_focused = focused == Some(id);
-                let custom = {
-                    let node = &mut this.nodes[id];
-                    match &mut node.content {
-                        Content::None => None,
-                        Content::Custom(draw_fn) => {
-                            Some((draw_fn.clone(), node.visual.text_color.value()))
-                        }
-                        Content::Text { text, style } => {
-                            let style = style.clone().color(node.visual.text_color.value());
-                            let width = node.visual.frame.target().width() + 0.5;
-                            p.text_wrapped(text, frame.origin(), width, &style);
-                            None
-                        }
-                        Content::TextInput(state) => {
-                            let pad = node.style.padding;
-                            let inner = Rect::from_xywh(
-                                frame.x0 + pad.left,
-                                frame.y0 + pad.top,
-                                (frame.width() - pad.left - pad.right).max(1.0),
-                                (frame.height() - pad.top - pad.bottom).max(1.0),
-                            );
-                            let text_color = node.visual.text_color.value();
-                            let style = state.style.clone().color(text_color);
-                            let line_h = f64::from(style.size * style.line_height);
-                            let text_y = inner.y0 + ((inner.height() - line_h) * 0.5).max(0.0);
-                            let value = state.value.get_untracked();
-
-                            let cursor = clamp_boundary(&value, state.cursor);
-                            let (sel_start, sel_end) = state.selection(&value);
-                            let (display, preedit_span) = if let Some((pre, clause)) =
-                                &state.preedit
-                                && !pre.is_empty()
-                            {
-                                let mut s = String::with_capacity(value.len() + pre.len());
-                                s.push_str(&value[..sel_start]);
-                                let start = s.len();
-                                s.push_str(pre);
-                                let end = s.len();
-                                s.push_str(&value[sel_end..]);
-                                (s, Some((start, end, *clause)))
-                            } else {
-                                (value.clone(), None)
-                            };
-
-                            let caret_byte = match preedit_span {
-                                Some((start, end, Some((_, c_end)))) => (start + c_end).min(end),
-                                Some((_, end, None)) => end,
-                                None => cursor,
-                            };
-                            let caret_x_raw = p.text_x_for_byte(&display, caret_byte, &style);
-
-                            if caret_x_raw - state.scroll_x > inner.width() - 2.0 {
-                                state.scroll_x = (caret_x_raw - inner.width() + 6.0).max(0.0);
-                            } else if caret_x_raw - state.scroll_x < 0.0 {
-                                state.scroll_x = caret_x_raw.max(0.0);
+                let paint_inner = |this: &mut Self, p: &mut Painter<'_>| {
+                    let is_focused = focused == Some(id);
+                    let custom = {
+                        let node = &mut this.nodes[id];
+                        match &mut node.content {
+                            Content::None => None,
+                            Content::Custom(draw_fn) | Content::Sized(draw_fn, _) => {
+                                Some((draw_fn.clone(), node.visual.text_color.value()))
                             }
-                            let origin_x = inner.x0 - state.scroll_x;
-                            state.cursor_rect = Rect::from_xywh(
-                                (origin_x + caret_x_raw).clamp(inner.x0, inner.x1),
-                                text_y,
-                                2.0,
-                                line_h,
-                            );
-
-                            p.with_clip(inner, 4.0, |p| {
-                                if is_focused && preedit_span.is_none() && sel_start != sel_end {
-                                    let sx0 =
-                                        origin_x + p.text_x_for_byte(&display, sel_start, &style);
-                                    let sx1 =
-                                        origin_x + p.text_x_for_byte(&display, sel_end, &style);
-                                    p.fill_rect(
-                                        Rect::from_xywh(sx0, text_y, (sx1 - sx0).max(2.0), line_h),
-                                        4.0,
-                                        active_theme.accent.with_alpha(0.24),
-                                    );
-                                }
-
-                                if display.is_empty() {
-                                    if !state.placeholder.is_empty() {
-                                        let ph_style = style.clone().color(active_theme.ink_soft);
-                                        p.text(
-                                            &state.placeholder,
-                                            Point::new(origin_x, text_y),
-                                            &ph_style,
-                                        );
-                                    }
+                            Content::Text { text, style, elide } => {
+                                let style = style.clone().color(node.visual.text_color.value());
+                                let width = node.visual.frame.target().width() + 0.5;
+                                if *elide {
+                                    p.text_elided(text, frame.origin(), width, &style);
                                 } else {
-                                    p.text(&display, Point::new(origin_x, text_y), &style);
+                                    p.text_wrapped(text, frame.origin(), width, &style);
                                 }
+                                None
+                            }
+                            Content::TextInput(state) => {
+                                let inner = text_input_inner(frame, node.style.padding);
+                                let text_color = node.visual.text_color.value();
+                                state.paint(p, inner, text_color, active_theme, is_focused);
+                                None
+                            }
+                        }
+                    };
+                    if let Some((draw_fn, color)) = custom {
+                        draw_fn(p, frame, color);
+                    }
 
-                                if let Some((start, end, clause)) = preedit_span {
-                                    let ux0 = origin_x + p.text_x_for_byte(&display, start, &style);
-                                    let ux1 = origin_x + p.text_x_for_byte(&display, end, &style);
-                                    let uy = text_y + line_h - 2.0;
-                                    p.fill_rect(
-                                        Rect::from_xywh(ux0, uy, (ux1 - ux0).max(2.0), 1.5),
-                                        0.5,
-                                        text_color.with_alpha(0.45),
-                                    );
-                                    if let Some((cs, ce)) = clause
-                                        && cs < ce
-                                    {
-                                        let cx0 = origin_x
-                                            + p.text_x_for_byte(
-                                                &display,
-                                                (start + cs).min(end),
-                                                &style,
-                                            );
-                                        let cx1 = origin_x
-                                            + p.text_x_for_byte(
-                                                &display,
-                                                (start + ce).min(end),
-                                                &style,
-                                            );
-                                        p.fill_rect(
-                                            Rect::from_xywh(
-                                                cx0,
-                                                uy - 0.5,
-                                                (cx1 - cx0).max(2.0),
-                                                2.5,
-                                            ),
-                                            1.0,
-                                            active_theme.accent,
-                                        );
+                    if clip_content {
+                        p.with_clip(frame, radius, |p| {
+                            p.with_transform(
+                                Transform::translate(Vec2::new(0.0, -scroll_y)),
+                                |p| {
+                                    for idx in 0..child_count {
+                                        let child = this.nodes[id].children[idx];
+                                        this.paint_node(child, p, focused);
                                     }
-                                }
-
-                                if is_focused && (preedit_span.is_some() || sel_start == sel_end) {
-                                    let cx = origin_x + caret_x_raw;
-                                    p.fill_rect(
-                                        Rect::from_xywh(
-                                            cx,
-                                            text_y + 1.0,
-                                            2.0,
-                                            (line_h - 2.0).max(4.0),
-                                        ),
-                                        1.0,
-                                        active_theme.accent,
-                                    );
-                                }
-                            });
-                            None
+                                },
+                            );
+                            // Draw subtle scrollbar thumb when content overflows.
+                            if scroll_max > 1.0 && frame.height() > 36.0 {
+                                let content_h = frame.height() + scroll_max;
+                                let thumb_h = ((frame.height() / content_h) * frame.height())
+                                    .clamp(24.0, frame.height() - 8.0);
+                                let frac = (scroll_y / scroll_max).clamp(0.0, 1.0);
+                                let thumb_y =
+                                    frame.y0 + 4.0 + frac * (frame.height() - thumb_h - 8.0);
+                                p.fill_rect(
+                                    Rect::from_xywh(frame.x1 - 8.0, thumb_y, 4.0, thumb_h),
+                                    2.0,
+                                    active_theme.ink.with_alpha(0.24),
+                                );
+                            }
+                        });
+                    } else {
+                        for idx in 0..child_count {
+                            let child = this.nodes[id].children[idx];
+                            this.paint_node(child, p, focused);
                         }
                     }
                 };
-                if let Some((draw_fn, color)) = custom {
-                    draw_fn(p, frame, color);
-                }
-
-                if clip_content {
-                    p.with_clip(frame, radius, |p| {
-                        p.with_transform(Transform::translate(Vec2::new(0.0, -scroll_y)), |p| {
-                            for child in &children {
-                                this.paint_node(*child, p, focused);
-                            }
-                        });
-                        // Draw subtle scrollbar thumb when content overflows.
-                        if scroll_max > 1.0 && frame.height() > 36.0 {
-                            let content_h = frame.height() + scroll_max;
-                            let thumb_h = ((frame.height() / content_h) * frame.height())
-                                .clamp(24.0, frame.height() - 8.0);
-                            let frac = (scroll_y / scroll_max).clamp(0.0, 1.0);
-                            let thumb_y = frame.y0 + 4.0 + frac * (frame.height() - thumb_h - 8.0);
-                            p.fill_rect(
-                                Rect::from_xywh(frame.x1 - 8.0, thumb_y, 4.0, thumb_h),
-                                2.0,
-                                active_theme.ink.with_alpha(0.24),
-                            );
-                        }
-                    });
+                if clip {
+                    p.with_clip(frame, radius, |p| paint_inner(this, p));
                 } else {
-                    for child in &children {
-                        this.paint_node(*child, p, focused);
-                    }
+                    paint_inner(this, p);
                 }
             });
         };
@@ -849,129 +642,163 @@ impl Tree {
         }
     }
 
-    /// The topmost interactive, enabled, visible node under `point` (accounting for scroll offsets).
-    pub fn hit_test(&self, point: Point) -> Option<NodeId> {
-        self.root.and_then(|r| self.hit(r, point))
+    /// Finds the topmost visible modal in paint order.
+    pub fn front_modal(&self) -> Option<NodeId> {
+        fn find(tree: &Tree, id: NodeId) -> Option<NodeId> {
+            let node = &tree.nodes[id];
+            if node.style.hidden || node.disabled {
+                return None;
+            }
+            node.children
+                .iter()
+                .rev()
+                .find_map(|&child| find(tree, child))
+                .or(node.modal_backdrop.then_some(id))
+        }
+        self.root
+            .filter(|_| self.has_modal)
+            .and_then(|id| find(self, id))
     }
 
-    fn hit(&self, id: NodeId, p: Point) -> Option<NodeId> {
-        let node = &self.nodes[id];
-        if node.style.hidden {
-            return None;
-        }
-        let f = node.visual.frame.target();
-        if p.x < f.x0 || p.x > f.x1 || p.y < f.y0 || p.y > f.y1 {
-            return None;
-        }
-        let child_p = if node.clip_content {
-            Point::new(p.x, p.y + node.visual.scroll_y.value())
-        } else {
-            p
-        };
-        for child in node.children.iter().rev() {
-            if let Some(hit) = self.hit(*child, child_p) {
-                return Some(hit);
+    /// Whether this attached, enabled node is reachable within the current interaction scope.
+    pub fn allows_interaction(&self, mut id: NodeId) -> bool {
+        let mut within_scope = self.active_modal.is_none();
+        while let Some(node) = self.nodes.get(id) {
+            if node.style.hidden || node.disabled {
+                return false;
+            }
+            within_scope |= self.active_modal == Some(id);
+            match node.parent {
+                Some(parent) => id = parent,
+                None => return within_scope && self.root == Some(id),
             }
         }
-        if !node.disabled && node.interaction.is_some() {
-            Some(id)
+        false
+    }
+
+    /// The transform from a node's painted coordinate space to the window.
+    pub fn window_transform(&self, id: NodeId) -> Option<Transform> {
+        let node = self.nodes.get(id)?;
+        let transform = node.transform().then(self.ancestor_transform(id)?);
+        Some(transform)
+    }
+
+    pub fn window_rect(&self, id: NodeId, rect: Rect) -> Option<Rect> {
+        self.window_transform(id)
+            .map(|transform| transformed_rect(transform, rect))
+    }
+
+    fn ancestor_transform(&self, id: NodeId) -> Option<Transform> {
+        let node = self.nodes.get(id)?;
+        if let Some(parent) = node.parent {
+            Some(
+                self.nodes
+                    .get(parent)?
+                    .child_transform()
+                    .then(self.window_transform(parent)?),
+            )
         } else {
-            None
+            (self.root == Some(id)).then_some(Transform::IDENTITY)
         }
+    }
+
+    /// Converts the window position to the same space as the node's paint callback.
+    pub fn pointer_geometry(&self, id: NodeId, point: Point) -> Option<(Point, Rect)> {
+        let frame = self.nodes.get(id)?.visual.frame.value();
+        let local = inverse_point(self.window_transform(id)?, point)?;
+        Some((local, frame))
+    }
+
+    /// The topmost interactive, enabled, visible node under `point`.
+    pub fn hit_test(&self, point: Point) -> Option<NodeId> {
+        self.hit_at(point, HitKind::Pointer)
     }
 
     /// Finds the innermost scroll container under `point`.
     pub fn scroll_target_at(&self, point: Point) -> Option<NodeId> {
-        self.root.and_then(|r| self.hit_scroll(r, point))
+        self.hit_at(point, HitKind::Scroll)
     }
 
-    fn hit_scroll(&self, id: NodeId, p: Point) -> Option<NodeId> {
-        let node = &self.nodes[id];
-        if node.style.hidden {
-            return None;
-        }
-        let f = node.visual.frame.target();
-        if p.x < f.x0 || p.x > f.x1 || p.y < f.y0 || p.y > f.y1 {
-            return None;
-        }
-        let child_p = if node.clip_content {
-            Point::new(p.x, p.y + node.visual.scroll_y.value())
-        } else {
-            p
-        };
-        for child in node.children.iter().rev() {
-            if let Some(hit) = self.hit_scroll(*child, child_p) {
-                return Some(hit);
-            }
-        }
-        if node.clip_content
-            || node
-                .interaction
-                .as_ref()
-                .is_some_and(|i| i.on_scroll.is_some())
-        {
-            Some(id)
-        } else {
-            None
-        }
-    }
-
-    /// Finds the innermost node with a tooltip under `point`, returning `(tooltip_text, anchor_rect)`.
+    /// Finds the innermost node with a tooltip under `point`, in window coordinates.
     pub fn tooltip_at(&self, point: Point) -> Option<(String, Rect)> {
-        self.root.and_then(|r| self.hit_tooltip(r, point))
+        let id = self.hit_at(point, HitKind::Tooltip)?;
+        let node = &self.nodes[id];
+        Some((
+            node.tooltip.clone()?,
+            transformed_rect(self.window_transform(id)?, node.visual.frame.value()),
+        ))
     }
 
-    fn hit_tooltip(&self, id: NodeId, p: Point) -> Option<(String, Rect)> {
+    /// True if `point` falls inside a draggable region and away from interactive widgets.
+    pub fn is_draggable_at(&self, point: Point) -> bool {
+        self.active_modal.is_none()
+            && self.hit_test(point).is_none()
+            && self.hit_at(point, HitKind::Draggable).is_some()
+    }
+
+    fn hit_at(&self, point: Point, kind: HitKind) -> Option<NodeId> {
+        let root = self.root?;
+        self.hit(root, point, kind, self.active_modal.is_none())
+    }
+
+    fn hit(&self, id: NodeId, point: Point, kind: HitKind, within_scope: bool) -> Option<NodeId> {
         let node = &self.nodes[id];
-        if node.style.hidden {
+        let opacity = node.visual.opacity.value() as f32;
+        let frame = node.visual.frame.value();
+        if node.style.hidden
+            || node.disabled
+            || opacity <= 0.005
+            || (opacity < 0.995 && !contains(frame.inset(-40.0), point, 0.0))
+        {
             return None;
         }
-        let f = node.visual.frame.target();
-        if p.x < f.x0 || p.x > f.x1 || p.y < f.y0 || p.y > f.y1 {
+        let within_scope = within_scope || self.active_modal == Some(id);
+        if !within_scope && !self.is_ancestor_of_modal(id) {
             return None;
         }
-        let child_p = if node.clip_content {
-            Point::new(p.x, p.y + node.visual.scroll_y.value())
-        } else {
-            p
-        };
-        for child in node.children.iter().rev() {
-            if let Some(hit) = self.hit_tooltip(*child, child_p) {
-                return Some(hit);
+        let point = inverse_point(node.transform(), point)?;
+        let inside = contains(frame, point, 0.0);
+        if !(node.clip_content || node.clip) || contains(frame, point, node.visual.radius.value()) {
+            let child_point = inverse_point(node.child_transform(), point)?;
+            for &child in node.children.iter().rev() {
+                if let Some(hit) = self.hit(child, child_point, kind, within_scope) {
+                    return Some(hit);
+                }
             }
         }
-        node.tooltip.as_ref().map(|t| (t.clone(), f))
+        if !within_scope || !inside {
+            return None;
+        }
+        let matches = match kind {
+            HitKind::Pointer => node.interaction.is_some() || node.role == Some(Role::Dialog),
+            HitKind::Scroll => {
+                node.clip_content
+                    || node
+                        .interaction
+                        .as_ref()
+                        .is_some_and(|i| i.on_scroll.is_some())
+            }
+            HitKind::Tooltip => node.tooltip.is_some(),
+            HitKind::Draggable => node.draggable,
+        };
+        matches.then_some(id)
     }
 
-    /// True if `point` falls inside a `.draggable()` region and not on an interactive widget.
-    pub fn is_draggable_at(&self, point: Point) -> bool {
-        if self.hit_test(point).is_some() {
-            return false;
-        }
-        self.root.is_some_and(|r| self.hit_draggable(r, point))
-    }
-
-    fn hit_draggable(&self, id: NodeId, p: Point) -> bool {
-        let node = &self.nodes[id];
-        if node.style.hidden {
-            return false;
-        }
-        let f = node.visual.frame.target();
-        if p.x < f.x0 || p.x > f.x1 || p.y < f.y0 || p.y > f.y1 {
-            return false;
-        }
-        for child in node.children.iter().rev() {
-            if self.hit_draggable(*child, p) {
+    fn is_ancestor_of_modal(&self, id: NodeId) -> bool {
+        let mut cursor = self.active_modal;
+        while let Some(current) = cursor {
+            if current == id {
                 return true;
             }
+            cursor = self.nodes[current].parent;
         }
-        node.draggable
+        false
     }
 
     /// All visible, enabled, focusable nodes in depth-first traversal order.
     pub fn focusable_nodes(&self) -> Vec<NodeId> {
         let mut out = Vec::new();
-        if let Some(root) = self.root {
+        if let Some(root) = self.active_modal.or(self.root) {
             self.collect_focusable(root, &mut out);
         }
         out
@@ -994,8 +821,10 @@ impl Tree {
     pub fn a11y_tree(&self, focused: Option<NodeId>, window_size: Size) -> A11yTree {
         let mut nodes = Vec::new();
         let mut root_children = Vec::new();
-        if let Some(root) = self.root {
-            self.collect_a11y(root, &mut nodes, &mut root_children);
+        if let Some(root) = self.active_modal.or(self.root)
+            && let Some(transform) = self.ancestor_transform(root)
+        {
+            self.collect_a11y(root, transform, &mut nodes, &mut root_children);
         }
         let mut win = A11yNode::new(
             WINDOW_A11Y_ID,
@@ -1016,13 +845,23 @@ impl Tree {
         }
     }
 
-    fn collect_a11y(&self, id: NodeId, out: &mut Vec<A11yNode>, parent_children: &mut Vec<A11yId>) {
+    fn collect_a11y(
+        &self,
+        id: NodeId,
+        parent_transform: Transform,
+        out: &mut Vec<A11yNode>,
+        parent_children: &mut Vec<A11yId>,
+    ) {
         let node = &self.nodes[id];
         if node.style.hidden {
             return;
         }
-        let bounds = node.visual.frame.target();
-        let focusable = !node.disabled && node.interaction.as_ref().is_some_and(|i| i.focusable);
+        let transform = node.transform().then(parent_transform);
+        let bounds = transformed_rect(transform, node.visual.frame.value());
+        let child_transform = node.child_transform().then(transform);
+        let focusable = !node.disabled
+            && (node.role == Some(Role::Dialog)
+                || node.interaction.as_ref().is_some_and(|i| i.focusable));
 
         match node.role {
             Some(
@@ -1066,6 +905,7 @@ impl Tree {
                         (!state.placeholder.is_empty()).then(|| state.placeholder.clone())
                     });
                     a.value = Some(state.value.get_untracked());
+                    a.multiline = state.multiline;
                 }
                 a.focusable = focusable;
                 a.disabled = node.disabled;
@@ -1085,7 +925,7 @@ impl Tree {
             Some(role) => {
                 let mut children = Vec::new();
                 for &child in &node.children {
-                    self.collect_a11y(child, out, &mut children);
+                    self.collect_a11y(child, child_transform, out, &mut children);
                 }
                 let mut a = A11yNode::new(id.to_a11y(), role, bounds);
                 a.label = node.a11y_label.clone();
@@ -1097,7 +937,7 @@ impl Tree {
             }
             None => {
                 for &child in &node.children {
-                    self.collect_a11y(child, out, parent_children);
+                    self.collect_a11y(child, child_transform, out, parent_children);
                 }
             }
         }
@@ -1115,6 +955,44 @@ impl Tree {
         }
         None
     }
+}
+
+#[derive(Clone, Copy)]
+enum HitKind {
+    Pointer,
+    Scroll,
+    Tooltip,
+    Draggable,
+}
+
+fn inverse_point(transform: Transform, point: Point) -> Option<Point> {
+    // Widget transforms only use uniform scale and translation.
+    let [scale, _, _, _, x, y] = transform.coeffs;
+    (scale.is_finite() && scale != 0.0)
+        .then(|| Point::new((point.x - x) / scale, (point.y - y) / scale))
+}
+
+fn transformed_rect(transform: Transform, rect: Rect) -> Rect {
+    let a = transform.apply(rect.origin());
+    let b = transform.apply(Point::new(rect.x1, rect.y1));
+    Rect::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y))
+}
+
+fn contains(frame: Rect, point: Point, radius: f64) -> bool {
+    if frame.width() <= 0.0
+        || frame.height() <= 0.0
+        || !(frame.x0..=frame.x1).contains(&point.x)
+        || !(frame.y0..=frame.y1).contains(&point.y)
+    {
+        return false;
+    }
+    if radius <= 0.0 {
+        return true;
+    }
+    let radius = radius.min(frame.width().min(frame.height()) * 0.5);
+    let x = point.x - point.x.clamp(frame.x0 + radius, frame.x1 - radius);
+    let y = point.y - point.y.clamp(frame.y0 + radius, frame.y1 - radius);
+    x * x + y * y <= radius * radius
 }
 
 /// Two layered shadows for an elevation level: a tight contact shadow and a wide, tinted

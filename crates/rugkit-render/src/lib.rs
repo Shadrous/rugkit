@@ -20,11 +20,13 @@ mod text;
 pub use brush::{Brush, Shadow};
 pub use color::Color;
 pub use geometry::{Point, Rect, Size, Transform, Vec2};
-pub use image::ImageData;
+pub use image::{ImageData, ImageFit};
 pub use offscreen::{OffscreenRenderer, SnapshotDiff, compare_rgba};
 pub use painter::{Canvas, Painter};
 pub use path::Path;
-pub use text::{FontFamily, FontWeight, TextStyle, TextSystem};
+pub use text::{
+    FontError, FontFamily, FontWeight, TextStyle, TextSystem, register_font, register_font_file,
+};
 
 /// Internal integration API for `rugkit-shell`.
 ///

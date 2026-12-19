@@ -27,6 +27,7 @@ pub(crate) struct Common {
     pub motion: Option<Motion>,
     pub a11y_label: Option<String>,
     pub draggable: bool,
+    pub clip: bool,
 }
 
 impl Common {
@@ -46,6 +47,9 @@ impl Common {
         }
         if self.draggable {
             cx.with_tree(|t| t.nodes[id].draggable = true);
+        }
+        if self.clip {
+            cx.with_tree(|t| t.nodes[id].clip = true);
         }
         if self.fill_width || self.grow.is_some() || self.padding.is_some() {
             cx.with_tree(|t| {
@@ -239,6 +243,15 @@ macro_rules! common_modifiers {
             /// transparent titlebars). Interactive children inside still receive clicks.
             pub fn draggable(mut self) -> Self {
                 self.common.draggable = true;
+                self
+            }
+
+            /// Clips this widget's content and children to its frame, rounded by its
+            /// [`radius`](Self::radius), so an image or a list fills a rounded card without
+            /// spilling past its corners. Pointer hits outside the rounded frame miss the
+            /// children too.
+            pub fn clip(mut self) -> Self {
+                self.common.clip = true;
                 self
             }
         }

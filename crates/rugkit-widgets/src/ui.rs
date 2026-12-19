@@ -7,16 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rugkit_layout::{Align, Justify, LayoutStyle, Length};
 use rugkit_reactive::{Owner, Signal, batch};
-use rugkit_render::{Color, Painter, Point, Rect, Size};
+use rugkit_render::{Color, Painter, Point, Rect, Size, TextSystem};
 use rugkit_shell::{
     A11yAction, A11yTree, App, FrameInfo, ImeEvent, ImeState, InputEvent, Key, Modifiers,
-    PointerButton, WakeHandle, WindowCommand, WindowSpec,
+    PointerButton, Role, WakeHandle, WindowCommand, WindowSpec,
 };
 
 use crate::async_rt;
 use crate::controls::paint_tooltip;
 use crate::inspector::Inspector;
 use crate::motion::{Animated, Motion};
+use crate::text_input::{TextInputState, text_input_inner};
 use crate::theme::{set_appearance, theme};
 use crate::tree::{Content, NodeId, PointerKind, TreeHandle};
 use crate::view::{BuildCx, View};
@@ -71,8 +72,11 @@ pub struct Ui {
     hovered: Option<NodeId>,
     captured: Option<NodeId>,
     focused: Option<NodeId>,
+    modal_focus: Vec<(NodeId, Option<NodeId>)>,
     pointer_pos: Option<Point>,
     modifiers: Modifiers,
+    editing_text: Option<TextSystem>,
+    scale: f64,
     animating: bool,
     last_size: Option<Size>,
     background: Animated<Color>,
@@ -110,8 +114,11 @@ impl Ui {
             hovered: None,
             captured: None,
             focused: None,
+            modal_focus: Vec::new(),
             pointer_pos: None,
             modifiers: Modifiers::default(),
+            editing_text: None,
+            scale: 1.0,
             animating: false,
             last_size: None,
             background: Animated::new(theme().background),
@@ -168,8 +175,11 @@ impl Ui {
             hovered: None,
             captured: None,
             focused: None,
+            modal_focus: Vec::new(),
             pointer_pos: None,
             modifiers: Modifiers::default(),
+            editing_text: None,
+            scale: 1.0,
             animating: false,
             last_size: None,
             background: Animated::new(theme().background),
@@ -183,6 +193,15 @@ impl Ui {
         }
     }
 
+    /// Finishes completed background work on the UI thread (async results, a hot-reload
+    /// patch), which may change signals and so mark the tree for a frame.
+    fn apply_background_work(&mut self) {
+        async_rt::drain_deliveries();
+        if self.reload_pending.swap(false, Ordering::SeqCst) {
+            self.reload_view();
+        }
+    }
+
     /// Rebuilds the view tree (if created with [`Self::new_reloadable`]) while preserving all
     /// signal state created in `init_state`.
     pub fn reload_view(&mut self) -> bool {
@@ -192,6 +211,7 @@ impl Ui {
         self.hovered = None;
         self.captured = None;
         self.focused = None;
+        self.modal_focus.clear();
         self.view_owner.dispose();
         self.tree.with(|t| t.clear());
         let new_owner = self.state_owner.run(Owner::new);
@@ -252,15 +272,35 @@ impl Ui {
     fn dispatch_pointer(&self, id: NodeId, kind: PointerKind, pos: Point) {
         let mods = self.modifiers;
         let hit = self.tree.with(|t| {
+            if !matches!(kind, PointerKind::Leave | PointerKind::Cancel)
+                && !t.allows_interaction(id)
+            {
+                return None;
+            }
             let n = t.nodes.get(id)?;
-            let rect = n.visual.frame.target();
-            n.interaction
-                .as_ref()
-                .and_then(|i| i.on_pointer.clone())
-                .map(|h| (h, rect))
+            let handler = n.interaction.as_ref()?.on_pointer.clone()?;
+            let (pos, rect) = t.pointer_geometry(id, pos)?;
+            Some((handler, pos, rect))
         });
-        if let Some((handler, rect)) = hit {
+        if let Some((handler, pos, rect)) = hit {
             batch(|| handler(kind, pos, rect, mods));
+        }
+    }
+
+    fn dispatch_drag(&self, id: NodeId, point: Point) -> bool {
+        let drag = self.tree.with(|t| {
+            if !t.allows_interaction(id) {
+                return None;
+            }
+            let handler = t.nodes.get(id)?.interaction.as_ref()?.on_drag.clone()?;
+            let (pos, rect) = t.pointer_geometry(id, point)?;
+            Some((handler, pos, rect))
+        });
+        if let Some((handler, pos, rect)) = drag {
+            batch(|| handler(pos, rect));
+            true
+        } else {
+            false
         }
     }
 
@@ -272,13 +312,6 @@ impl Ui {
         let old = self.signals(self.hovered);
         let new = self.signals(target);
         self.hovered = target;
-        if let Some(prev_id) = prev {
-            self.dispatch_pointer(
-                prev_id,
-                PointerKind::Leave,
-                self.pointer_pos.unwrap_or(Point::ZERO),
-            );
-        }
         batch(|| {
             if let Some((h, _, _)) = old {
                 h.set_if_changed(false);
@@ -287,17 +320,83 @@ impl Ui {
                 h.set_if_changed(true);
             }
         });
+        if let Some(prev_id) = prev {
+            self.dispatch_pointer(
+                prev_id,
+                PointerKind::Leave,
+                self.pointer_pos.unwrap_or(Point::ZERO),
+            );
+        }
+    }
+
+    fn focusable(&self, id: NodeId) -> bool {
+        self.tree.with(|t| {
+            t.allows_interaction(id)
+                && (t.nodes[id].role == Some(Role::Dialog)
+                    || t.nodes[id]
+                        .interaction
+                        .as_ref()
+                        .is_some_and(|i| i.focusable))
+        })
+    }
+
+    fn sync_modal(&mut self) {
+        let (previous, active) = self.tree.with(|t| {
+            let previous = t.active_modal;
+            t.active_modal = t.front_modal();
+            (previous, t.active_modal)
+        });
+
+        if previous != active {
+            let restore = if let Some(active) = active {
+                if let Some(index) = self.modal_focus.iter().position(|&(id, _)| id == active) {
+                    let restore = self
+                        .modal_focus
+                        .get(index + 1)
+                        .and_then(|&(_, focus)| focus);
+                    self.modal_focus.truncate(index + 1);
+                    restore
+                } else {
+                    self.modal_focus.push((active, self.focused));
+                    None
+                }
+            } else {
+                let restore = self.modal_focus.first().and_then(|&(_, focus)| focus);
+                self.modal_focus.clear();
+                restore
+            };
+
+            if let Some(captured) = self.captured.take() {
+                self.dispatch_pointer(
+                    captured,
+                    PointerKind::Cancel,
+                    self.pointer_pos.unwrap_or(Point::ZERO),
+                );
+                if let Some((_, pressed, _)) = self.signals(Some(captured)) {
+                    pressed.set_if_changed(false);
+                }
+            }
+            self.set_hover(None);
+            let next = restore
+                .filter(|&id| self.focusable(id))
+                .or_else(|| active.and_then(|id| self.initial_modal_focus(id)));
+            self.set_focus(next);
+        } else if self.focused.is_some_and(|id| !self.focusable(id)) {
+            self.set_focus(active.and_then(|id| self.initial_modal_focus(id)));
+        }
+    }
+
+    fn initial_modal_focus(&self, backdrop: NodeId) -> Option<NodeId> {
+        self.tree.with(|t| {
+            t.focusable_nodes()
+                .first()
+                .copied()
+                .or_else(|| t.nodes.get(backdrop)?.children.first().copied())
+        })
     }
 
     fn set_focus(&mut self, target: Option<NodeId>) {
-        let target = target.filter(|&id| {
-            self.tree.with(|t| {
-                t.nodes
-                    .get(id)
-                    .and_then(|n| n.interaction.as_ref())
-                    .is_some_and(|i| i.focusable)
-            })
-        });
+        let target = target.filter(|&id| self.focusable(id));
         if target == self.focused {
             return;
         }
@@ -328,6 +427,8 @@ impl Ui {
     fn move_focus(&mut self, backwards: bool) {
         let list = self.tree.with(|t| t.focusable_nodes());
         if list.is_empty() {
+            let active = self.tree.with(|t| t.active_modal);
+            self.set_focus(active.and_then(|id| self.initial_modal_focus(id)));
             return;
         }
         let next = match self
@@ -354,6 +455,9 @@ impl Ui {
 
     fn activate_node(&mut self, id: NodeId) {
         let handler = self.tree.with(|t| {
+            if !t.allows_interaction(id) {
+                return None;
+            }
             t.nodes
                 .get(id)
                 .and_then(|n| n.interaction.as_ref())
@@ -368,6 +472,17 @@ impl Ui {
         if self.inspector_allowed && self.inspector.handle_key(key, modifiers) {
             self.tree.with(|t| t.mark_needs_frame());
             return;
+        }
+
+        if *key == Key::Escape {
+            let close = self.tree.with(|t| {
+                let id = t.active_modal?;
+                t.nodes[id].interaction.as_ref()?.on_key.clone()
+            });
+            if let Some(close) = close {
+                batch(|| close(key, modifiers));
+                return;
+            }
         }
 
         // Tab / Shift+Tab always cycles focus.
@@ -411,6 +526,16 @@ impl Ui {
         modifiers: Modifiers,
         text: Option<&str>,
     ) {
+        // The platform owns editing keys while an IME composition is active.
+        if self.tree.with(|t| {
+            matches!(&t.nodes[id].content, Content::TextInput(state) if state.preedit.is_some())
+        }) {
+            if *key == Key::Escape {
+                self.edit_text_state(id, |s| s.preedit = None);
+            }
+            return;
+        }
+
         // Handle clipboard & select-all shortcuts first (outside tree borrow when writing signals).
         if modifiers.command() && !modifiers.alt {
             if let Key::Character(c) = key {
@@ -457,83 +582,52 @@ impl Ui {
                     }
                     "v" => {
                         if let Some(paste) = self.clipboard.get_text() {
-                            // Strip newlines for single-line input.
-                            let clean = paste.replace(['\r', '\n'], " ");
-                            self.mutate_text_input(id, |s| s.insert_text(&clean));
+                            self.mutate_text_input(id, |s| s.insert_text(&paste));
                         }
                         return;
                     }
                     _ => {}
                 }
             }
-            if *key == Key::ArrowLeft {
-                self.tree.with(|t| {
-                    if let Some(n) = t.nodes.get_mut(id)
-                        && let Content::TextInput(s) = &mut n.content
-                    {
-                        s.move_home(modifiers.shift);
-                        t.mark_needs_frame();
-                    }
-                });
-                return;
-            }
-            if *key == Key::ArrowRight {
-                self.tree.with(|t| {
-                    if let Some(n) = t.nodes.get_mut(id)
-                        && let Content::TextInput(s) = &mut n.content
-                    {
-                        s.move_end(modifiers.shift);
-                        t.mark_needs_frame();
-                    }
+            if matches!(key, Key::ArrowLeft | Key::ArrowRight) {
+                self.edit_text_state(id, |s| {
+                    s.move_line_edge(*key == Key::ArrowRight, modifiers.shift)
                 });
                 return;
             }
         }
 
         match key {
-            Key::Backspace => self.mutate_text_input(id, |s| s.backspace()),
-            Key::Delete => self.mutate_text_input(id, |s| s.delete_forward()),
-            Key::ArrowLeft => {
-                self.tree.with(|t| {
-                    if let Some(n) = t.nodes.get_mut(id)
-                        && let Content::TextInput(s) = &mut n.content
-                    {
-                        s.move_left(modifiers.shift);
-                        t.mark_needs_frame();
-                    }
-                });
+            Key::Backspace => self.mutate_text_input(id, TextInputState::backspace),
+            Key::Delete => self.mutate_text_input(id, TextInputState::delete_forward),
+            Key::ArrowLeft => self.edit_text_state(id, |s| s.move_left(modifiers.shift)),
+            Key::ArrowRight => self.edit_text_state(id, |s| s.move_right(modifiers.shift)),
+            Key::Home | Key::End => {
+                self.edit_text_state(id, |s| s.move_line_edge(*key == Key::End, modifiers.shift));
             }
-            Key::ArrowRight => {
+            Key::ArrowUp | Key::ArrowDown => {
+                let scale = self.scale;
+                let shapes = self.editing_text.get_or_insert_with(TextSystem::new);
                 self.tree.with(|t| {
                     if let Some(n) = t.nodes.get_mut(id)
-                        && let Content::TextInput(s) = &mut n.content
+                        && let Content::TextInput(state) = &mut n.content
                     {
-                        s.move_right(modifiers.shift);
-                        t.mark_needs_frame();
-                    }
-                });
-            }
-            Key::Home => {
-                self.tree.with(|t| {
-                    if let Some(n) = t.nodes.get_mut(id)
-                        && let Content::TextInput(s) = &mut n.content
-                    {
-                        s.move_home(modifiers.shift);
-                        t.mark_needs_frame();
-                    }
-                });
-            }
-            Key::End => {
-                self.tree.with(|t| {
-                    if let Some(n) = t.nodes.get_mut(id)
-                        && let Content::TextInput(s) = &mut n.content
-                    {
-                        s.move_end(modifiers.shift);
+                        state.move_vertical(*key == Key::ArrowDown, modifiers.shift, shapes, scale);
                         t.mark_needs_frame();
                     }
                 });
             }
             Key::Enter => {
+                let multiline = self.tree.with(|t| {
+                    matches!(&t.nodes[id].content, Content::TextInput(state) if state.multiline)
+                });
+                if multiline && !modifiers.ctrl && !modifiers.meta && !modifiers.alt {
+                    self.mutate_text_input(id, |s| s.insert_text("\n"));
+                    return;
+                }
+                if multiline && (!modifiers.command() || modifiers.alt) {
+                    return;
+                }
                 let submit = self.tree.with(|t| {
                     t.nodes.get(id).and_then(|n| match &n.content {
                         Content::TextInput(s) => {
@@ -567,11 +661,43 @@ impl Ui {
         }
     }
 
-    /// Runs a mutation on a `TextInputState` while avoiding signal writes during a tree borrow.
-    fn mutate_text_input(&mut self, id: NodeId, f: impl FnOnce(&mut crate::tree::TextInputState)) {
-        // Temporarily extract the TextInputState? No: `insert_text` writes `value` signal,
-        // which triggers effects that borrow `TreeHandle`. So we swap the state out, run `f`
-        // inside `batch`, and put it back!
+    fn edit_text_state(&self, id: NodeId, f: impl FnOnce(&mut TextInputState)) {
+        self.tree.with(|t| {
+            if let Some(n) = t.nodes.get_mut(id)
+                && let Content::TextInput(state) = &mut n.content
+            {
+                f(state);
+                t.mark_needs_frame();
+            }
+        });
+    }
+
+    fn select_text_at(&mut self, id: NodeId, point: Point, extend: bool) {
+        let scale = self.scale;
+        self.tree.with(|t| {
+            if !t.allows_interaction(id) {
+                return;
+            }
+            let Some((point, frame)) = t.pointer_geometry(id, point) else {
+                return;
+            };
+            let node = &mut t.nodes[id];
+            if let Content::TextInput(state) = &mut node.content {
+                let shapes = self.editing_text.get_or_insert_with(TextSystem::new);
+                state.place_cursor(
+                    point,
+                    text_input_inner(frame, node.style.padding),
+                    extend,
+                    shapes,
+                    scale,
+                );
+                t.mark_needs_frame();
+            }
+        });
+    }
+
+    /// Restores the extracted state before reactive effects from text changes can run.
+    fn mutate_text_input(&mut self, id: NodeId, f: impl FnOnce(&mut TextInputState)) {
         let extracted = self.tree.with(|t| {
             let n = t.nodes.get_mut(id)?;
             match std::mem::replace(&mut n.content, Content::None) {
@@ -583,12 +709,14 @@ impl Ui {
             }
         });
         if let Some(mut state) = extracted {
-            batch(|| f(&mut state));
-            self.tree.with(|t| {
-                if let Some(n) = t.nodes.get_mut(id) {
-                    n.content = Content::TextInput(state);
-                    t.mark_needs_frame();
-                }
+            batch(|| {
+                f(&mut state);
+                self.tree.with(|t| {
+                    if let Some(n) = t.nodes.get_mut(id) {
+                        n.content = Content::TextInput(state);
+                        t.mark_needs_frame();
+                    }
+                });
             });
         }
     }
@@ -598,18 +726,7 @@ impl Ui {
         match ime {
             ImeEvent::Enabled => {}
             ImeEvent::Preedit(text, range) => {
-                self.tree.with(|t| {
-                    if let Some(n) = t.nodes.get_mut(focused)
-                        && let Content::TextInput(s) = &mut n.content
-                    {
-                        s.preedit = if text.is_empty() {
-                            None
-                        } else {
-                            Some((text.clone(), *range))
-                        };
-                        t.mark_needs_frame();
-                    }
-                });
+                self.edit_text_state(focused, |state| state.set_preedit(text, *range));
             }
             ImeEvent::Commit(text) => {
                 self.mutate_text_input(focused, |s| {
@@ -620,14 +737,7 @@ impl Ui {
                 });
             }
             ImeEvent::Disabled => {
-                self.tree.with(|t| {
-                    if let Some(n) = t.nodes.get_mut(focused)
-                        && let Content::TextInput(s) = &mut n.content
-                    {
-                        s.preedit = None;
-                        t.mark_needs_frame();
-                    }
-                });
+                self.edit_text_state(focused, |state| state.preedit = None);
             }
         }
     }
@@ -666,24 +776,18 @@ impl App for Ui {
     }
 
     fn event(&mut self, event: &InputEvent) {
+        self.sync_modal();
         match event {
             InputEvent::PointerMove(p) => {
                 self.pointer_pos = Some(*p);
                 let target = self.tree.with(|t| t.hit_test(*p));
                 self.set_hover(target);
                 if let Some(captured) = self.captured {
+                    self.select_text_at(captured, *p, true);
                     self.dispatch_pointer(captured, PointerKind::Move, *p);
-                    let drag = self.tree.with(|t| {
-                        let n = t.nodes.get(captured)?;
-                        let f = n.visual.frame.target();
-                        n.interaction
-                            .as_ref()
-                            .and_then(|i| i.on_drag.clone())
-                            .map(|h| (h, f))
-                    });
-                    if let Some((handler, rect)) = drag {
-                        batch(|| handler(*p, rect));
-                    } else if let Some((_, pressed, _)) = self.signals(Some(captured)) {
+                    if !self.dispatch_drag(captured, *p)
+                        && let Some((_, pressed, _)) = self.signals(Some(captured))
+                    {
                         pressed.set_if_changed(target == Some(captured));
                     }
                 } else if let Some(id) = target {
@@ -696,7 +800,17 @@ impl App for Ui {
                     self.tree.with(|t| (t.hit_test(*p), t.is_draggable_at(*p)));
                 self.set_hover(target);
                 if *btn == PointerButton::Primary {
-                    self.set_focus(target);
+                    if target.is_some_and(|id| {
+                        self.tree.with(|t| {
+                            t.nodes
+                                .get(id)
+                                .and_then(|n| n.interaction.as_ref())
+                                .is_some_and(|i| i.focusable)
+                        })
+                    }) || self.modal_focus.is_empty()
+                    {
+                        self.set_focus(target);
+                    }
                     self.captured = target;
                     if let Some((_, pressed, _)) = self.signals(target) {
                         pressed.set(true);
@@ -707,17 +821,8 @@ impl App for Ui {
                 if let Some(id) = target {
                     self.dispatch_pointer(id, PointerKind::Down(*btn), *p);
                     if *btn == PointerButton::Primary {
-                        let drag = self.tree.with(|t| {
-                            let n = t.nodes.get(id)?;
-                            let f = n.visual.frame.target();
-                            n.interaction
-                                .as_ref()
-                                .and_then(|i| i.on_drag.clone())
-                                .map(|h| (h, f))
-                        });
-                        if let Some((handler, rect)) = drag {
-                            batch(|| handler(*p, rect));
-                        }
+                        self.select_text_at(id, *p, self.modifiers.shift);
+                        self.dispatch_drag(id, *p);
                     }
                 }
             }
@@ -728,15 +833,16 @@ impl App for Ui {
                     let Some(captured) = self.captured.take() else {
                         return;
                     };
-                    self.dispatch_pointer(captured, PointerKind::Up(*btn), *p);
+                    let inside = target == Some(captured);
+                    self.dispatch_pointer(captured, PointerKind::Up(*btn, inside), *p);
                     if let Some((_, pressed, _)) = self.signals(Some(captured)) {
                         pressed.set_if_changed(false);
                     }
-                    if target == Some(captured) {
+                    if inside {
                         self.activate_node(captured);
                     }
                 } else if let Some(id) = target {
-                    self.dispatch_pointer(id, PointerKind::Up(*btn), *p);
+                    self.dispatch_pointer(id, PointerKind::Up(*btn, true), *p);
                 }
             }
             InputEvent::PointerLeave => {
@@ -810,15 +916,21 @@ impl App for Ui {
         }
     }
 
+    fn woken(&mut self) -> bool {
+        self.apply_background_work();
+        self.wants_frame()
+    }
+
     fn draw(&mut self, painter: &mut Painter<'_>, frame: &FrameInfo) {
-        async_rt::drain_deliveries();
-        if self.reload_pending.swap(false, Ordering::SeqCst) {
-            self.reload_view();
+        self.apply_background_work();
+        if self.tree.with(|t| t.needs_frame) {
+            self.sync_modal();
         }
         // Clamp so a hitch can't fling springs across the screen; apply inspector slow-mo.
         let dt = frame.dt.as_secs_f64().min(1.0 / 20.0) * self.inspector.time_scale;
         let resized = self.last_size != Some(frame.size);
         self.last_size = Some(frame.size);
+        self.scale = frame.scale;
 
         let target_bg = theme().background;
         if !self.bg_initialized {
@@ -833,11 +945,12 @@ impl App for Ui {
             frame.reduce_motion,
         );
 
-        painter.fill_rect(
-            Rect::from_origin_size(Point::ZERO, frame.size),
-            0.0,
-            self.background.value(),
-        );
+        let bg = self.background.value();
+        if bg.a >= 0.999 {
+            painter.set_clear_color(bg);
+        } else {
+            painter.fill_rect(Rect::from_origin_size(Point::ZERO, frame.size), 0.0, bg);
+        }
         let focused = self.focused;
         let pointer_pos = self.pointer_pos;
         let tree = self.tree.clone();
@@ -864,11 +977,14 @@ impl App for Ui {
     fn ime_state(&self) -> Option<ImeState> {
         let focused = self.focused?;
         self.tree.with(|t| {
+            if !t.allows_interaction(focused) {
+                return None;
+            }
             let n = t.nodes.get(focused)?;
             match &n.content {
                 Content::TextInput(s) => Some(ImeState {
                     enabled: true,
-                    cursor_rect: Some(s.cursor_rect),
+                    cursor_rect: t.window_rect(focused, s.cursor_rect),
                 }),
                 _ => None,
             }
@@ -876,37 +992,39 @@ impl App for Ui {
     }
 
     fn a11y_tree(&mut self) -> Option<A11yTree> {
+        self.sync_modal();
         let size = self.last_size.unwrap_or_default();
         Some(self.tree.with(|t| t.a11y_tree(self.focused, size)))
     }
 
     fn a11y_action(&mut self, action: &A11yAction) {
+        self.sync_modal();
+        let id = match action {
+            A11yAction::Click(id)
+            | A11yAction::Focus(id)
+            | A11yAction::Blur(id)
+            | A11yAction::SetValue(id, _)
+            | A11yAction::ReplaceSelectedText(id, _) => NodeId::from_a11y(*id),
+        };
+        if !self.tree.with(|t| t.allows_interaction(id)) {
+            return;
+        }
         match action {
-            A11yAction::Click(id) => {
-                let node_id = NodeId::from_a11y(*id);
-                if self.tree.with(|t| t.nodes.contains_key(node_id)) {
-                    self.set_focus(Some(node_id));
-                    self.activate_node(node_id);
+            A11yAction::Click(_) => {
+                if self.focusable(id) {
+                    self.set_focus(Some(id));
+                    self.activate_node(id);
                 }
             }
-            A11yAction::Focus(id) => {
-                let node_id = NodeId::from_a11y(*id);
-                self.set_focus(Some(node_id));
+            A11yAction::Focus(_) if self.focusable(id) => self.set_focus(Some(id)),
+            A11yAction::Blur(_) if self.focused == Some(id) => self.set_focus(None),
+            A11yAction::SetValue(_, value) => {
+                self.mutate_text_input(id, |s| s.set_value(value.clone()));
             }
-            A11yAction::Blur(id) => {
-                let node_id = NodeId::from_a11y(*id);
-                if self.focused == Some(node_id) {
-                    self.set_focus(None);
-                }
+            A11yAction::ReplaceSelectedText(_, value) => {
+                self.mutate_text_input(id, |s| s.insert_text(value));
             }
-            A11yAction::SetValue(id, value) => {
-                let node_id = NodeId::from_a11y(*id);
-                self.mutate_text_input(node_id, |s| s.set_value(value.clone()));
-            }
-            A11yAction::ReplaceSelectedText(id, value) => {
-                let node_id = NodeId::from_a11y(*id);
-                self.mutate_text_input(node_id, |s| s.insert_text(value));
-            }
+            _ => {}
         }
     }
 
@@ -1042,6 +1160,53 @@ mod tests {
             PointerButton::Primary,
         ));
         assert_eq!(clicks.get_untracked(), 0);
+    }
+
+    #[test]
+    fn hit_testing_uses_animated_frames_and_nested_paint_coordinates() {
+        use rugkit_render::Vec2;
+
+        let clicked = signal(None);
+        let mut ui = Ui::new(move || {
+            column((crate::canvas(|_, _| {})
+                .width(60.0)
+                .height(50.0)
+                .on_click(move |point| clicked.set(Some(point))),))
+            .scale(1.5)
+        });
+        let mut canvas = Canvas::new();
+        settle(&mut ui, &mut canvas);
+        let id = button_node(&ui);
+        ui.tree.with(|t| {
+            let node = &mut t.nodes[id];
+            let target = node.visual.frame.target().translate(Vec2::new(100.0, 0.0));
+            node.visual.frame.set_target(target);
+            node.visual.lift.snap(-12.0);
+        });
+        draw(&mut ui, &mut canvas, 1.0 / 120.0);
+        let (position, future) = ui.tree.with(|t| {
+            let node = &t.nodes[id];
+            let transform = t.window_transform(id).unwrap();
+            let frame = node.visual.frame.value();
+            let position = transform.apply(Point::new(frame.x0 + 5.0, frame.y0 + 7.0));
+            let future = transform.apply(node.visual.frame.target().center());
+            assert_eq!(t.hit_test(position), Some(id));
+            assert!(
+                t.hit_test(future).is_none(),
+                "future geometry does not take clicks"
+            );
+            (position, future)
+        });
+
+        ui.event(&InputEvent::PointerDown(position, PointerButton::Primary));
+        ui.event(&InputEvent::PointerUp(position, PointerButton::Primary));
+        let local = clicked.get_untracked().unwrap();
+        assert!((local.x - 5.0).abs() < 1e-6 && (local.y - 7.0).abs() < 1e-6);
+
+        clicked.set(None);
+        ui.event(&InputEvent::PointerDown(future, PointerButton::Primary));
+        ui.event(&InputEvent::PointerUp(future, PointerButton::Primary));
+        assert!(clicked.get_untracked().is_none());
     }
 
     #[test]

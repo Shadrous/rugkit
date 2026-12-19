@@ -127,13 +127,13 @@ impl OffscreenRenderer {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let params = vello::RenderParams {
-            base_color: background.to_peniko(),
+            base_color: canvas.clear_color().unwrap_or(background).to_peniko(),
             width,
             height,
             antialiasing_method: vello::AaConfig::Area,
         };
         self.renderer
-            .render_to_texture(
+            .render_to_texture_checked(
                 &self.device,
                 &self.queue,
                 canvas.vello_scene(),
