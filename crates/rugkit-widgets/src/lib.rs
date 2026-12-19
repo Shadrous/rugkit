@@ -23,6 +23,8 @@ mod async_rt;
 mod canvas;
 mod common;
 mod controls;
+#[cfg(test)]
+mod gap_tests;
 mod harness;
 #[cfg(feature = "icons")]
 pub mod icons;

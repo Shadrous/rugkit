@@ -34,10 +34,10 @@ use crate::view::View;
 
 /// Drives a [`Ui`] headlessly for automated tests.
 pub struct Harness {
-    ui: Ui,
+    pub(crate) ui: Ui,
     canvas: Canvas,
     size: Size,
-    scale: f64,
+    pub(crate) scale: f64,
     time: Duration,
     reduce_motion: bool,
     appearance: Appearance,

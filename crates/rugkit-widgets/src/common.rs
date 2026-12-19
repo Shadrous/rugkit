@@ -26,11 +26,33 @@ pub(crate) struct Common {
     pub border: Option<(f64, Prop<Color>)>,
     pub motion: Option<Motion>,
     pub a11y_label: Option<String>,
+    pub a11y_hidden: bool,
     pub draggable: bool,
     pub clip: bool,
 }
 
+/// The visual properties a caller set, which a widget's own hover, press and focus styling
+/// leaves alone.
+#[derive(Copy, Clone)]
+pub(crate) struct Owned {
+    pub background: bool,
+    pub border: bool,
+    pub elevation: bool,
+    pub shadow_tint: bool,
+    pub scale: bool,
+}
+
 impl Common {
+    pub fn owned(&self) -> Owned {
+        Owned {
+            background: self.background.is_some(),
+            border: self.border.is_some(),
+            elevation: self.elevation.is_some(),
+            shadow_tint: self.shadow_tint.is_some(),
+            scale: self.scale.is_some(),
+        }
+    }
+
     /// Applies the modifiers to a built node. Runs after the widget's own defaults, so user
     /// modifiers win.
     pub fn apply(self, cx: &mut BuildCx, id: NodeId) {
@@ -39,11 +61,14 @@ impl Common {
         }
         if let Some(tint) = self.shadow_tint {
             cx.bind(id, tint, |t, id, v| {
-                t.nodes[id].visual.shadow_tint = v;
+                t.nodes[id].visual.shadow_tint = Some(v);
             });
         }
         if let Some(label) = self.a11y_label {
             cx.with_tree(|t| t.nodes[id].a11y_label = Some(label));
+        }
+        if self.a11y_hidden {
+            cx.with_tree(|t| t.nodes[id].a11y_hidden = true);
         }
         if self.draggable {
             cx.with_tree(|t| t.nodes[id].draggable = true);
@@ -236,6 +261,14 @@ macro_rules! common_modifiers {
             /// Explicit accessible label for screen readers (VoiceOver) and the test harness.
             pub fn a11y_label(mut self, label: impl Into<String>) -> Self {
                 self.common.a11y_label = Some(label.into());
+                self
+            }
+
+            /// Leaves this widget and everything inside it out of accessibility, for things that
+            /// say nothing: an icon drawn as text, a divider, a label that repeats its
+            /// neighbour. Don't hide anything people can press or type into.
+            pub fn a11y_hidden(mut self) -> Self {
+                self.common.a11y_hidden = true;
                 self
             }
 

@@ -31,6 +31,16 @@ impl<T: Clone> Clone for Prop<T> {
     }
 }
 
+impl<T: Clone> Prop<T> {
+    /// The current value. A reactive one subscribes whatever is running to the signals it reads.
+    pub(crate) fn get(&self) -> T {
+        match self {
+            Self::Static(v) => v.clone(),
+            Self::Dynamic(f) => f(),
+        }
+    }
+}
+
 /// Converts plain values and closures into a [`Prop`], so every widget setter accepts either:
 ///
 /// ```

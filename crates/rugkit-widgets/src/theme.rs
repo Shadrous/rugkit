@@ -111,6 +111,9 @@ pub struct Theme {
     pub warning: Color,
     /// Subtle hairline border colour.
     pub border: Color,
+    /// What elevated surfaces cast: dark in every theme, since a light shadow looks like a
+    /// glow. Widgets with an accent colour tint it.
+    pub shadow: Color,
     /// Corner radius scale.
     pub radii: Radii,
     /// Spacing scale.
@@ -136,6 +139,7 @@ impl Theme {
         negative: Color::from_hex(0xFF5A5F),
         warning: Color::from_hex(0xFF9F1C),
         border: Color::rgba(0.118, 0.106, 0.227, 0.12),
+        shadow: Color::from_hex(0x1E1B3A),
         radii: Radii::PLAYFUL,
         spacing: Spacing::PLAYFUL,
         type_scale: TypeScale::PLAYFUL,
@@ -155,6 +159,7 @@ impl Theme {
         negative: Color::from_hex(0xFF6B70),
         warning: Color::from_hex(0xFFB74D),
         border: Color::rgba(0.961, 0.953, 1.0, 0.14),
+        shadow: Color::BLACK,
         radii: Radii::PLAYFUL,
         spacing: Spacing::PLAYFUL,
         type_scale: TypeScale::PLAYFUL,

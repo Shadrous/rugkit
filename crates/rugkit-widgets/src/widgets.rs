@@ -8,7 +8,7 @@ use rugkit_reactive::{Signal, signal};
 use rugkit_render::{Color, FontFamily, FontWeight, ImageData, ImageFit, Rect, TextStyle};
 use rugkit_shell::Role;
 
-use crate::common::{Common, common_modifiers};
+use crate::common::{Common, Owned, common_modifiers};
 use crate::prop::{IntoProp, Prop};
 use crate::text_input::TextInputState;
 use crate::theme::theme;
@@ -146,7 +146,7 @@ enum Variant {
 pub struct Button {
     label: Prop<String>,
     variant: Variant,
-    tint: Option<Color>,
+    tint: Option<Prop<Color>>,
     label_color: Option<Prop<Color>>,
     label_size: f32,
     label_weight: FontWeight,
@@ -223,12 +223,13 @@ impl Button {
     }
 
     /// Fills a primary button with `color` instead of the theme accent, or a
-    /// [`flat`](Self::flat) button with `color` instead of nothing.
-    pub fn tint(mut self, color: Color) -> Self {
+    /// [`flat`](Self::flat) button with `color` instead of nothing. Static or reactive;
+    /// changes animate.
+    pub fn tint(mut self, color: impl IntoProp<Color>) -> Self {
         if self.variant != Variant::Flat {
             self.variant = Variant::Primary;
         }
-        self.tint = Some(color);
+        self.tint = Some(color.into_prop());
         self
     }
 
@@ -288,8 +289,8 @@ impl View for Button {
         let pressed = signal(false);
         let focused = signal(false);
         let variant = self.variant;
-        let custom_tint = self.tint;
-        let custom_border = self.common.border.is_some();
+        let tint = self.tint;
+        let owned = self.common.owned();
         let (rest_elevation, gloss) = match variant {
             Variant::Primary => (6.0, true),
             Variant::Secondary => (3.0, false),
@@ -339,6 +340,7 @@ impl View for Button {
         if let Some(view) = self.leading {
             children.push(view.build(cx));
         }
+        let leading = children.first().copied();
         #[cfg(feature = "icons")]
         if let Some((name, size)) = self.icon {
             children.push(
@@ -363,6 +365,10 @@ impl View for Button {
         if children.len() > 1 {
             cx.with_tree(|t| t.update_style(id, |s| s.gap = 10.0));
         }
+        if !icon_only && let Some(leading) = leading {
+            // The label names the button; an icon font's text is the icon's name.
+            cx.with_tree(|t| t.nodes[leading].a11y_hidden = true);
+        }
         if icon_only {
             cx.with_tree(|t| {
                 t.update_style(id, |s| {
@@ -384,6 +390,7 @@ impl View for Button {
             id,
             Prop::Dynamic(Rc::new(move || {
                 let t = bg_theme();
+                let custom_tint = tint.as_ref().map(Prop::get);
                 let base = match variant {
                     Variant::Primary => custom_tint.unwrap_or(t.accent),
                     Variant::Secondary => t.surface,
@@ -406,25 +413,19 @@ impl View for Button {
                 } else {
                     base
                 };
-                let tint = match variant {
-                    Variant::Primary => custom_tint.unwrap_or(t.accent),
-                    Variant::Secondary | Variant::Flat => t.ink,
+                let shadow = match variant {
+                    Variant::Primary => Some(custom_tint.unwrap_or(t.accent)),
+                    Variant::Secondary | Variant::Flat => None,
                 };
                 let border = if variant == Variant::Secondary {
                     t.border
                 } else {
                     Color::TRANSPARENT
                 };
-                (bg, tint, border)
+                (bg, shadow, border)
             })),
-            move |tree, id, (bg, tint, border)| {
-                let n = &mut tree.nodes[id];
-                n.visual.shadow_tint = tint;
-                Node::animate(n.laid_out, &mut n.visual.background, bg);
-                // A `.border(..)` set by the caller owns the border colour.
-                if !custom_border {
-                    Node::animate(n.laid_out, &mut n.visual.border_color, border);
-                }
+            move |tree, id, (bg, shadow, border)| {
+                style_surface(&mut tree.nodes[id], owned, bg, border, shadow);
             },
         );
         cx.bind(
@@ -438,16 +439,39 @@ impl View for Button {
                 let ring = if focused.get() { 1.0 } else { 0.0 };
                 (elev, scale, lift, ring)
             })),
-            |tree, id, (elevation, scale, lift, ring)| {
+            move |tree, id, (elevation, scale, lift, ring)| {
                 let n = &mut tree.nodes[id];
-                Node::animate(n.laid_out, &mut n.visual.elevation, elevation);
-                Node::animate(n.laid_out, &mut n.visual.scale, scale);
+                if !owned.elevation {
+                    Node::animate(n.laid_out, &mut n.visual.elevation, elevation);
+                }
+                if !owned.scale {
+                    Node::animate(n.laid_out, &mut n.visual.scale, scale);
+                }
                 Node::animate(n.laid_out, &mut n.visual.lift, lift);
                 Node::animate(n.laid_out, &mut n.visual.focus_ring, ring);
             },
         );
         self.common.apply(cx, id);
         id
+    }
+}
+
+/// Applies a widget's own colours for its current state, except those the caller set.
+fn style_surface(
+    n: &mut Node,
+    owned: Owned,
+    background: Color,
+    border: Color,
+    shadow_tint: Option<Color>,
+) {
+    if !owned.shadow_tint {
+        n.visual.shadow_tint = shadow_tint;
+    }
+    if !owned.background {
+        Node::animate(n.laid_out, &mut n.visual.background, background);
+    }
+    if !owned.border {
+        Node::animate(n.laid_out, &mut n.visual.border_color, border);
     }
 }
 
@@ -511,6 +535,12 @@ impl TextInput {
         self
     }
 
+    /// Typeface of the text and the placeholder. The default is the system UI face.
+    pub fn family(mut self, family: FontFamily) -> Self {
+        self.style.family = family;
+        self
+    }
+
     /// Enables a taller plain-text field that accepts line breaks and scrolls to its caret.
     ///
     /// Enter inserts a new line. Command+Enter (Control+Enter on other platforms) runs
@@ -543,6 +573,7 @@ impl View for TextInput {
         let focused = signal(false);
         let value = self.value;
         let initial_len = value.with_untracked(String::len);
+        let owned = self.common.owned();
 
         let id = cx.node(
             LayoutStyle {
@@ -620,14 +651,14 @@ impl View for TextInput {
                 let elev = if is_focused { 4.0 } else { 1.0 };
                 (bg, border, t.ink, t.accent, ring, elev)
             })),
-            |tree, id, (bg, border, ink, tint, ring, elev)| {
+            move |tree, id, (bg, border, ink, tint, ring, elev)| {
                 let n = &mut tree.nodes[id];
-                n.visual.shadow_tint = tint;
-                Node::animate(n.laid_out, &mut n.visual.background, bg);
-                Node::animate(n.laid_out, &mut n.visual.border_color, border);
+                style_surface(n, owned, bg, border, Some(tint));
                 Node::animate(n.laid_out, &mut n.visual.text_color, ink);
                 Node::animate(n.laid_out, &mut n.visual.focus_ring, ring);
-                Node::animate(n.laid_out, &mut n.visual.elevation, elev);
+                if !owned.elevation {
+                    Node::animate(n.laid_out, &mut n.visual.elevation, elev);
+                }
             },
         );
         self.common.apply(cx, id);

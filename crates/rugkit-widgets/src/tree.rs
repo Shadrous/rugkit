@@ -90,7 +90,8 @@ pub(crate) struct Visual {
     pub gloss: bool,
     pub radius: Animated<f64>,
     pub elevation: Animated<f64>,
-    pub shadow_tint: Color,
+    /// Colour of the ambient shadow; `None` is the theme's shadow colour.
+    pub shadow_tint: Option<Color>,
     pub border_width: f64,
     pub border_color: Animated<Color>,
     pub scale: Animated<f64>,
@@ -114,7 +115,7 @@ impl Default for Visual {
             gloss: false,
             radius: Animated::new(0.0).geometry(),
             elevation: Animated::new(0.0).geometry(),
-            shadow_tint: t.ink,
+            shadow_tint: None,
             border_width: 0.0,
             border_color: Animated::new(Color::TRANSPARENT),
             scale: Animated::new(1.0).geometry(),
@@ -140,6 +141,8 @@ pub(crate) struct Node {
     pub interaction: Option<Interaction>,
     /// Semantic role for accessibility.
     pub role: Option<Role>,
+    /// Left out of accessibility, with everything inside it.
+    pub a11y_hidden: bool,
     /// Explicit accessibility label (overrides inferred label).
     pub a11y_label: Option<String>,
     /// Live checked/toggled getter for checkboxes, switches and radios.
@@ -256,6 +259,7 @@ impl Tree {
                 laid_out: false,
                 interaction: None,
                 role: None,
+                a11y_hidden: false,
                 a11y_label: None,
                 a11y_checked: None,
                 a11y_numeric: None,
@@ -337,13 +341,15 @@ impl Tree {
             root_layout,
             (size.width, size.height),
             |key, known, avail_w| {
-                let id = NodeId::from(KeyData::from_ffi(key));
-                match nodes.get(id).map(|n| &n.content) {
-                    Some(Content::Text {
+                let Some(node) = nodes.get(NodeId::from(KeyData::from_ffi(key))) else {
+                    return (0.0, 0.0);
+                };
+                match &node.content {
+                    Content::Text {
                         text,
                         style,
                         elide: true,
-                    }) => {
+                    } => {
                         // Natural width, but free to shrink: the overflow is elided.
                         let s = painter.measure_text(text, None, style);
                         let w = avail_w.map_or(s.width, |a| s.width.min(a));
@@ -352,22 +358,22 @@ impl Tree {
                             known.1.unwrap_or(s.height.ceil()),
                         )
                     }
-                    Some(Content::Text { text, style, .. }) => {
-                        let max = known.0.or(avail_w);
+                    Content::Text { text, style, .. } => {
+                        // The width layout knows includes the padding, the one it offers doesn't.
+                        let padding = node.style.padding.left + node.style.padding.right;
+                        let max = known.0.map(|w| (w - padding).max(0.0)).or(avail_w);
                         let s = painter.measure_text(text, max, style);
                         (
                             known.0.unwrap_or(s.width.ceil()),
                             known.1.unwrap_or(s.height.ceil()),
                         )
                     }
-                    Some(Content::TextInput(state)) => {
+                    Content::TextInput(state) => {
                         let line_h = f64::from(state.style.size * state.style.line_height).ceil();
                         (known.0.unwrap_or(240.0), known.1.unwrap_or(line_h))
                     }
-                    Some(Content::Sized(_, (w, h))) => {
-                        (known.0.unwrap_or(*w), known.1.unwrap_or(*h))
-                    }
-                    _ => (0.0, 0.0),
+                    Content::Sized(_, (w, h)) => (known.0.unwrap_or(*w), known.1.unwrap_or(*h)),
+                    Content::None | Content::Custom(_) => (0.0, 0.0),
                 }
             },
         );
@@ -502,7 +508,9 @@ impl Tree {
         let draw_body = |this: &mut Self, p: &mut Painter<'_>| {
             p.with_transform(transform, |p| {
                 if elevation > 0.05 {
-                    paint_elevation(p, frame, radius, elevation, shadow_tint, active_theme.ink);
+                    let shadow = active_theme.shadow;
+                    let tint = shadow_tint.unwrap_or(shadow);
+                    paint_elevation(p, frame, radius, elevation, tint, shadow);
                 }
                 if bg.a > 0.001 {
                     if gloss {
@@ -548,11 +556,14 @@ impl Tree {
                             }
                             Content::Text { text, style, elide } => {
                                 let style = style.clone().color(node.visual.text_color.value());
-                                let width = node.visual.frame.target().width() + 0.5;
+                                let pad = node.style.padding;
+                                let origin = Point::new(frame.x0 + pad.left, frame.y0 + pad.top);
+                                let width =
+                                    node.visual.frame.target().width() - pad.left - pad.right + 0.5;
                                 if *elide {
-                                    p.text_elided(text, frame.origin(), width, &style);
+                                    p.text_elided(text, origin, width, &style);
                                 } else {
-                                    p.text_wrapped(text, frame.origin(), width, &style);
+                                    p.text_wrapped(text, origin, width, &style);
                                 }
                                 None
                             }
@@ -853,7 +864,7 @@ impl Tree {
         parent_children: &mut Vec<A11yId>,
     ) {
         let node = &self.nodes[id];
-        if node.style.hidden {
+        if node.style.hidden || node.a11y_hidden {
             return;
         }
         let transform = node.transform().then(parent_transform);
@@ -945,6 +956,9 @@ impl Tree {
 
     fn first_descendant_text(&self, id: NodeId) -> Option<String> {
         let node = &self.nodes[id];
+        if node.a11y_hidden {
+            return None;
+        }
         if let Content::Text { text, .. } = &node.content {
             return Some(text.clone());
         }
@@ -997,12 +1011,19 @@ fn contains(frame: Rect, point: Point, radius: f64) -> bool {
 
 /// Two layered shadows for an elevation level: a tight contact shadow and a wide, tinted
 /// ambient one. Blur radii are capped so large cards stay comfortably inside the 8ms GPU budget.
-fn paint_elevation(p: &mut Painter<'_>, frame: Rect, radius: f64, e: f64, tint: Color, ink: Color) {
+fn paint_elevation(
+    p: &mut Painter<'_>,
+    frame: Rect,
+    radius: f64,
+    e: f64,
+    tint: Color,
+    shadow: Color,
+) {
     p.shadow(
         frame,
         radius,
         &Shadow::new(
-            ink.with_alpha(0.10),
+            shadow.with_alpha(0.10),
             Vec2::new(0.0, (e * 0.3).min(4.0)),
             (e * 0.9).min(8.0),
         ),
