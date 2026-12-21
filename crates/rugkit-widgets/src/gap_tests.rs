@@ -3,7 +3,7 @@
 
 use rugkit_reactive::{Signal, signal};
 use rugkit_render::{Color, FontFamily, OffscreenRenderer, Point, Rect, Size};
-use rugkit_shell::{Appearance, ColorScheme, InputEvent, Key, PointerButton, Role};
+use rugkit_shell::{App, Appearance, ColorScheme, InputEvent, Key, PointerButton, Role};
 
 use crate::tree::{Content, NodeId};
 use crate::{
@@ -382,6 +382,18 @@ fn a_handle_outlives_its_widget() {
     drop(h);
     assert!(!handle.is_focused());
     handle.focus();
+}
+
+// ---- Closing -----------------------------------------------------------------------------
+
+#[test]
+fn closing_runs_its_handler_once() {
+    let saved = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = saved.clone();
+    let mut ui = crate::Ui::new(|| text("Hi")).on_closing(move || count.set(count.get() + 1));
+    ui.closing();
+    ui.closing();
+    assert_eq!(saved.get(), 1);
 }
 
 // ---- Rows --------------------------------------------------------------------------------

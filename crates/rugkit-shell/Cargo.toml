@@ -22,5 +22,12 @@ arboard.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit.workspace = true
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { workspace = true, features = ["NSRunningApplication", "libc"] }
+
+[[test]]
+name = "closing"
+harness = false
+
 [lints]
 workspace = true

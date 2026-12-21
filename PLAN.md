@@ -279,6 +279,7 @@ Order: vertical slice first. Prove that the "slick" feel works on a few widgets 
   - *Looks:* elevated surfaces cast `Theme::shadow`, dark in both modes, instead of the ink colour, which glowed in dark mode. A background, border, elevation, shadow tint or scale set on a button or text field survives its hover, press and focus styling. `text()` honours padding, `text_input()` has `family()`, `Button::tint()` can be reactive, and `.fill_height()` works on any widget, canvases and lists included.
   - *Accessibility:* a button is named by its label, not by its leading icon's text, and `.a11y_hidden()` leaves decoration out.
   - *Input:* `virtual_list` reports presses of any button with the position in the row and window (`on_row_press`). `.on_context_menu()` on any widget, with `context_menu` and `popover_at` floating at a point. `FocusHandle` moves focus from code.
+  - *Closing:* `App::closing` and `Ui::on_closing` run once when a window closes, also when the Dock quits the app.
   - *For other apps:* `Theme` has a new public field, `shadow`, and `Role` has `Menu` and `MenuItem`, so code that builds a `Theme` field by field or matches every `Role` must be updated.
 
 ## Open questions

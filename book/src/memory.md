@@ -32,6 +32,10 @@ Work done in `draw` instead still shows, but it costs a frame for every wake. Se
 
 Every frame has a fixed cost, however little changed, because rugkit redraws the whole window. On a base M1 a full-size window that redraws once a second uses 80 to 100 MB and 1.0 to 1.3% of a CPU core; a window that only clears and presents through wgpu already uses 0.5%.
 
+## Saving when the app quits
+
+`Ui::on_closing(|| ...)` runs once when a window closes for good: its close button, ⌘Q, or Quit in the Dock. Finish saving before it returns. When macOS quits an app it ends the process right afterwards, so `run` never returns and no `Drop` runs. An `App` that wraps `Ui` must pass `App::closing` on to it, as it does `woken`. A crash or a forced quit calls nothing, so save important changes as they happen.
+
 ## Hidden windows
 
 While a window is hidden (minimised, fully covered, on another Space, or with the display asleep), rugkit draws nothing and its event loop sleeps. Animations and redraws that came due in the meantime run as soon as the window is visible again.

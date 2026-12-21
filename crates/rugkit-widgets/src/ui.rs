@@ -85,6 +85,7 @@ pub struct Ui {
     new_windows: Vec<WindowSpec>,
     clipboard: Clipboard,
     on_menu_action: Option<MenuHandler>,
+    on_closing: Option<Rc<dyn Fn()>>,
     inspector: Inspector,
     inspector_allowed: bool,
 }
@@ -127,6 +128,7 @@ impl Ui {
             new_windows: Vec::new(),
             clipboard: Clipboard::System,
             on_menu_action: None,
+            on_closing: None,
             inspector: Inspector::default(),
             inspector_allowed: cfg!(debug_assertions),
         }
@@ -188,6 +190,7 @@ impl Ui {
             new_windows: Vec::new(),
             clipboard: Clipboard::System,
             on_menu_action: None,
+            on_closing: None,
             inspector: Inspector::default(),
             inspector_allowed: cfg!(debug_assertions),
         }
@@ -251,6 +254,14 @@ impl Ui {
     /// Registers a handler invoked when a native menu bar item is activated (by its item ID).
     pub fn on_menu_action(mut self, f: impl Fn(&str) + 'static) -> Self {
         self.on_menu_action = Some(Rc::new(f));
+        self
+    }
+
+    /// Registers a handler that runs once when the window closes for good: its close button, the
+    /// standard Quit menu item, or a quit from the Dock. Save state here. The handler must
+    /// finish the work itself, since the process may end as soon as it returns.
+    pub fn on_closing(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_closing = Some(Rc::new(f));
         self
     }
 
@@ -1052,6 +1063,12 @@ impl App for Ui {
                 self.mutate_text_input(id, |s| s.insert_text(value));
             }
             _ => {}
+        }
+    }
+
+    fn closing(&mut self) {
+        if let Some(handler) = self.on_closing.take() {
+            batch(|| handler());
         }
     }
 

@@ -166,6 +166,12 @@ pub trait App: 'static {
         Vec::new()
     }
 
+    /// Called once when the window closes for good: through its close button,
+    /// [`WindowCommand::CloseWindow`], the standard Quit menu item, or a quit from the Dock
+    /// or by the system. Save state here, and finish before returning: the process may end
+    /// right after, without dropping anything.
+    fn closing(&mut self) {}
+
     /// Called after the frame drawn by [`App::draw`] has been rendered and queued for the
     /// display. Use it to time startup ("first frame presented") or frame pacing; drawing
     /// here has no effect.
@@ -939,7 +945,9 @@ impl Shell {
     }
 
     fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
-        self.windows.remove(&id);
+        if let Some(mut win) = self.windows.remove(&id) {
+            win.app.closing();
+        }
         if self.focused_window == Some(id) {
             self.focused_window = self.windows.keys().next().copied();
         }
@@ -1157,6 +1165,14 @@ impl ApplicationHandler<UserEvent> for Shell {
                 event_loop.exit();
                 return;
             }
+        }
+    }
+
+    /// Also where macOS ends up when the app is told to quit: it terminates the process right
+    /// after this, so `run` never returns and nothing is dropped.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        for win in self.windows.values_mut() {
+            win.app.closing();
         }
     }
 

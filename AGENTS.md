@@ -33,4 +33,6 @@ M1_AUTOPLAY=1 M1_EXIT_AFTER=2 cargo run --release --example counter
 M0_EXIT_AFTER=2 cargo run --release --example m0_pixels
 ```
 
+`RUGKIT_WINDOW_TESTS=1 cargo test -p rugkit-shell --test closing` also opens windows and quits them as the Dock does. Run it after changing how windows close.
+
 Build guide changes with `mdbook build book`. See [CI](.github/workflows/ci.yml) for the macOS and MSRV jobs.
