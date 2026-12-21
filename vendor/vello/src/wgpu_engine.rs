@@ -939,6 +939,12 @@ impl WgpuEngine {
         self.pool.clear();
     }
 
+    /// Destroys the pooled buffers the last recording didn't use (rugkit patch). Returns whether
+    /// there were any.
+    pub(crate) fn trim_pool_to_last(&mut self) -> bool {
+        self.pool.trim(1)
+    }
+
     /// Destroys a persistent image (rugkit patch). The next recording must use a new proxy.
     pub(crate) fn release_image(&mut self, proxy: ImageProxy) {
         if let Some((texture, _view)) = self.bind_map.image_map.remove(&proxy.id) {
@@ -1166,19 +1172,23 @@ impl ResourcePool {
         })
     }
 
-    /// Destroys buffers that haven't been reused for `max_age` recordings.
-    fn trim(&mut self, max_age: u64) {
+    /// Destroys buffers that haven't been reused for `max_age` recordings. Returns whether there
+    /// were any.
+    fn trim(&mut self, max_age: u64) -> bool {
         let generation = self.generation;
+        let mut destroyed = false;
         self.bufs.retain(|_, bufs| {
             bufs.retain(|(buf, returned)| {
                 let keep = generation.saturating_sub(*returned) <= max_age;
                 if !keep {
                     buf.destroy();
+                    destroyed = true;
                 }
                 keep
             });
             !bufs.is_empty()
         });
+        destroyed
     }
 
     /// Destroys every pooled buffer.

@@ -42,6 +42,25 @@ pub struct FullShaders {
     // 2-level dispatch works for CPU pathtag scan even for large
     // inputs, 3-level is not yet implemented.
     pub pathtag_is_cpu: bool,
+    /// The format fine rasterization writes (rugkit patch).
+    #[cfg(feature = "wgpu")]
+    pub output_format: ImageFormat,
+}
+
+/// Points the fine shaders' output binding at `format` (rugkit patch); other shaders have no
+/// such binding and pass through. Shader writes are in RGBA order whatever the format.
+#[cfg(feature = "wgpu")]
+fn with_output_format(
+    source: std::borrow::Cow<'static, str>,
+    format: ImageFormat,
+) -> std::borrow::Cow<'static, str> {
+    const RGBA: &str = "texture_storage_2d<rgba8unorm, write>";
+    const BGRA: &str = "texture_storage_2d<bgra8unorm, write>";
+    if matches!(format, ImageFormat::Bgra8) && source.contains(RGBA) {
+        source.replace(RGBA, BGRA).into()
+    } else {
+        source
+    }
 }
 
 #[cfg(feature = "wgpu")]
@@ -53,6 +72,10 @@ pub(crate) fn full_shaders(
     use crate::wgpu_engine::CpuShaderType;
     use BindType::*;
 
+    let output_format = match options.output_format {
+        wgpu::TextureFormat::Bgra8Unorm => ImageFormat::Bgra8,
+        _ => ImageFormat::Rgba8,
+    };
     let mut force_gpu = false;
     let force_gpu_from: Option<&str> = None;
     // Uncomment this to force use of GPU shaders from the specified shader and later even
@@ -80,7 +103,7 @@ pub(crate) fn full_shaders(
             engine.add_compute_shader(
                 device,
                 concat!("vello.", $label),
-                source,
+                with_output_format(source, output_format),
                 &$bindings,
                 if force_gpu {
                     CpuShaderType::Missing
@@ -210,7 +233,7 @@ pub(crate) fn full_shaders(
         BufReadOnly,
         BufReadOnly,
         Buffer,
-        Image(ImageFormat::Rgba8),
+        Image(output_format),
         ImageRead(ImageFormat::Rgba8),
         ImageRead(ImageFormat::Rgba8),
         // Mask LUT buffer, used only when MSAA is enabled.
@@ -270,5 +293,6 @@ pub(crate) fn full_shaders(
         fine_msaa8,
         fine_msaa16,
         pathtag_is_cpu: options.use_cpu,
+        output_format,
     })
 }
