@@ -955,9 +955,7 @@ impl App for Ui {
         let pointer_pos = self.pointer_pos;
         let tree = self.tree.clone();
         tree.with(|t| {
-            if t.needs_layout || resized {
-                t.compute_layout(frame.size, painter);
-            }
+            t.update_layout(frame.size, resized, painter);
             self.animating = t.step(dt, frame.reduce_motion) || bg_moving;
             t.paint(painter, focused);
             if let Some(pos) = pointer_pos
@@ -1141,6 +1139,202 @@ mod tests {
             "springs should take several frames, took {frames}"
         );
         assert!(!ui.wants_frame());
+    }
+
+    /// Layout is skipped when changed text measures the same. Whatever texts came before, every
+    /// frame must end up where a new UI showing only the last ones puts it.
+    #[test]
+    fn changed_text_lays_out_like_a_new_ui() {
+        use crate::{Stack, row};
+
+        fn view(texts: [Signal<String>; 4]) -> Stack {
+            let [a, b, c, d] = texts;
+            column((
+                row((
+                    text(move || a.get()).tabular_numbers(),
+                    button("Between"),
+                    text(move || b.get()).elide().fill_width(),
+                ))
+                .gap(8.0)
+                .fill_width(),
+                row((text(move || c.get()).size(20.0), button("End"))),
+                column((text(move || d.get()), button("Below"))).width(140.0),
+            ))
+        }
+        let targets = |ui: &Ui| {
+            ui.tree.with(|t| {
+                let mut frames = Vec::new();
+                let mut stack = vec![t.root.unwrap()];
+                while let Some(id) = stack.pop() {
+                    frames.push(t.nodes[id].visual.frame.target());
+                    stack.extend(&t.nodes[id].children);
+                }
+                frames
+            })
+        };
+        // The last two are as wide as each other but wrap differently.
+        const TEXTS: [&str; 12] = [
+            "1:23",
+            "1:24",
+            "11:24",
+            "",
+            "a",
+            "Two words",
+            "words Two",
+            "A much longer text that wraps onto several lines",
+            "A much longer line that wraps onto several texts",
+            "x\ny",
+            "mmmmmm i mmmmmm i mmmmmm i",
+            "mmmmmm mmmmmm mmmmmm i i i",
+        ];
+        fn settle_at(ui: &mut Ui, canvas: &mut Canvas, size: Size) {
+            loop {
+                ui.draw(
+                    &mut canvas.begin_frame(2.0),
+                    &frame(size, 1.0 / 60.0, false),
+                );
+                if !ui.wants_frame() {
+                    break;
+                }
+            }
+        }
+        let texts = [0; 4].map(|_| signal(String::from(TEXTS[0])));
+        let mut ui = Ui::new(move || view(texts));
+        let mut canvas = Canvas::new();
+        let mut size = Size::new(400.0, 300.0);
+        settle_at(&mut ui, &mut canvas, size);
+        let mut random = 12345_u32;
+        let mut below = |n: usize| {
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (random >> 16) as usize % n
+        };
+        for step in 0..200 {
+            // Usually one text, now and then several at once, or none and only a resize.
+            for _ in 0..[1, 1, 2, 3, 0][below(5)] {
+                texts[below(4)].set(TEXTS[below(TEXTS.len())].into());
+            }
+            // Resizing makes layout ask about more and more widths. Several resizes in a row
+            // exceed what a node remembers.
+            for _ in 0..[0, 0, 0, 1, 40][below(5)] {
+                size = Size::new(150.0 + below(300) as f64, 300.0);
+                settle_at(&mut ui, &mut canvas, size);
+            }
+            settle_at(&mut ui, &mut canvas, size);
+
+            let same = texts.map(|t| signal(t.get_untracked()));
+            let mut fresh = Ui::new(move || view(same));
+            settle_at(&mut fresh, &mut Canvas::new(), size);
+            let now = texts.map(|t| t.get_untracked());
+            assert_eq!(
+                targets(&ui),
+                targets(&fresh),
+                "step {step}: {now:?}, {size:?}"
+            );
+        }
+
+        // A clock with tabular digits is laid out once, however long it ticks.
+        texts[0].set("1:23".into());
+        settle_at(&mut ui, &mut canvas, size);
+        let layouts = ui.tree.with(|t| t.layouts);
+        for second in 24..60 {
+            texts[0].set(format!("1:{second}"));
+            settle_at(&mut ui, &mut canvas, size);
+        }
+        assert_eq!(ui.tree.with(|t| t.layouts), layouts);
+    }
+
+    /// Two texts of the same size on one line can wrap differently. Layout must run again for
+    /// them, however many wide windows it saw first and whatever else changed in that frame.
+    #[test]
+    fn text_that_wraps_differently_is_laid_out_again() {
+        const BEFORE: &str = "mmmmmm i mmmmmm i mmmmmm i";
+        const AFTER: &str = "mmmmmm mmmmmm mmmmmm i i i";
+        let height = |ui: &mut Ui, clock: &str, value: &str, widths: &[f64]| {
+            let (clock, value) = (clock.to_string(), value.to_string());
+            for &width in widths {
+                let mut canvas = Canvas::new();
+                ui.draw(
+                    &mut canvas.begin_frame(2.0),
+                    &frame(Size::new(width, 300.0), 1.0, false),
+                );
+            }
+            ui.tree.with(|t| {
+                let find = |wanted: &str| {
+                    let mut nodes = t.nodes.values();
+                    let node = nodes.find(
+                        |n| matches!(&n.content, Content::Text { text, .. } if text == wanted),
+                    );
+                    node.unwrap().visual.frame.target()
+                };
+                assert!(find(&clock).height() > 0.0);
+                find(&value).height()
+            })
+        };
+        let build = |clock: Signal<String>, value: Signal<String>| {
+            Ui::new(move || {
+                column((
+                    text(move || clock.get()).tabular_numbers(),
+                    text(move || value.get()).fill_width(),
+                ))
+                .fill_width()
+            })
+        };
+        let new = |clock: &str, value: &str, width: f64| {
+            let mut ui = build(signal(clock.into()), signal(value.into()));
+            height(&mut ui, clock, value, &[width])
+        };
+        assert_eq!(new("1:23", BEFORE, 400.0), new("1:23", AFTER, 400.0));
+        let narrow = (60..300)
+            .map(f64::from)
+            .find(|&w| new("1:23", BEFORE, w) != new("1:23", AFTER, w))
+            .expect("the texts wrap differently somewhere");
+
+        // Few or many wide windows before the narrow one.
+        for wide in [1, 60] {
+            let (clock, value) = (signal(String::from("1:23")), signal(BEFORE.to_string()));
+            let mut ui = build(clock, value);
+            let widths: Vec<_> = (0..wide)
+                .map(|i| 400.0 + f64::from(i))
+                .chain([narrow])
+                .collect();
+            height(&mut ui, "1:23", BEFORE, &widths);
+            clock.set("1:24".into());
+            value.set(AFTER.into());
+            let got = height(&mut ui, "1:24", AFTER, &[narrow]);
+            assert_eq!(got, new("1:24", AFTER, narrow), "after {wide} wide windows");
+            // The other way round: whichever of the two texts is looked at first.
+            value.set(BEFORE.into());
+            clock.set("1:25".into());
+            let got = height(&mut ui, "1:25", BEFORE, &[narrow]);
+            assert_eq!(
+                got,
+                new("1:25", BEFORE, narrow),
+                "after {wide} wide windows"
+            );
+        }
+    }
+
+    /// A hidden window draws nothing, but its clocks go on ticking.
+    #[test]
+    fn text_that_changes_without_frames_is_remembered_once() {
+        use crate::keyed;
+
+        let rows = signal(vec![1]);
+        let time = signal(0);
+        let clock = move || text(move || time.get().to_string());
+        let mut ui = Ui::new(move || {
+            column((
+                clock(),
+                column(keyed(move || rows.get(), |row| *row, move |_| clock())),
+            ))
+        });
+        settle(&mut ui, &mut Canvas::new());
+        for second in 1..1000 {
+            time.set(second);
+        }
+        assert_eq!(ui.tree.with(|t| t.changed_text.len()), 2);
+        rows.set(vec![]);
+        assert_eq!(ui.tree.with(|t| t.changed_text.len()), 1);
     }
 
     #[test]
