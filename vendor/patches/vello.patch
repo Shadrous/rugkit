@@ -315,16 +315,18 @@
  mod debug;
  mod recording;
  mod render;
-@@ -334,6 +336,8 @@
+@@ -333,7 +335,10 @@
+     engine: WgpuEngine,
      resolver: Resolver,
      image_atlas: Option<recording::ImageProxy>,
++    gradients: Option<render::GradientImage>,
      shaders: FullShaders,
 +    /// Feedback-driven bump buffer capacities (rugkit patch).
 +    bump: bump::BumpController,
      #[cfg(feature = "debug_layers")]
      debug: debug::DebugRenderer,
      #[cfg(feature = "wgpu-profiler")]
-@@ -404,6 +408,14 @@
+@@ -404,6 +409,14 @@
      ///
      /// For much more discussion of expected usage patterns, see the documentation on that type.
      pub pipeline_cache: Option<wgpu::PipelineCache>,
@@ -339,7 +341,7 @@
  }
  
  #[cfg(feature = "wgpu")]
-@@ -417,6 +429,7 @@
+@@ -417,6 +430,7 @@
              #[cfg(not(target_os = "macos"))]
              num_init_threads: None,
              pipeline_cache: None,
@@ -347,7 +349,7 @@
          }
      }
  }
-@@ -433,6 +446,10 @@
+@@ -433,6 +447,10 @@
      /// Creates a new renderer for the specified device.
      pub fn new(device: &Device, options: RendererOptions) -> Result<Self> {
          let mut engine = WgpuEngine::new(options.use_cpu, options.pipeline_cache.clone());
@@ -358,15 +360,17 @@
          // If we are running in parallel (i.e. the number of threads is not 1)
          if options.num_init_threads != NonZeroUsize::new(1) {
              #[cfg(not(target_arch = "wasm32"))]
-@@ -450,6 +467,7 @@
+@@ -449,7 +467,9 @@
+             engine,
              resolver: Resolver::new(),
              image_atlas: None,
++            gradients: None,
              shaders,
 +            bump: bump::BumpController::new(),
              #[cfg(feature = "debug_layers")]
              debug,
              #[cfg(feature = "wgpu-profiler")]
-@@ -481,12 +499,137 @@
+@@ -481,12 +501,142 @@
          texture: &TextureView,
          params: &RenderParams,
      ) -> Result<()> {
@@ -428,6 +432,9 @@
 +        self.settle_feedback(device);
 +        self.bump.shrink();
 +        self.engine.release_pool();
++        if let Some(gradients) = self.gradients.take() {
++            self.engine.release_image(gradients.proxy);
++        }
 +        self.trim_atlas();
 +    }
 +
@@ -458,10 +465,11 @@
 +        false
 +    }
 +
-+    /// Bytes of GPU scratch memory the renderer holds between frames: pooled buffers, plus
-+    /// the bump buffer capacities the next frame will use (rugkit patch).
++    /// Bytes of GPU scratch memory the renderer holds between frames: pooled buffers and the
++    /// gradient texture (rugkit patch).
 +    pub fn scratch_bytes(&self) -> u64 {
-+        self.engine.pooled_bytes()
++        let gradients = self.gradients.as_ref().map_or(0, |g| g.ramps.len() * 4);
++        self.engine.pooled_bytes() + gradients as u64
 +    }
 +
 +    /// Bytes the bump-allocated buffers of the next frame will take, excluding the
@@ -499,13 +507,14 @@
              &mut self.resolver,
              &self.shaders,
              &mut self.image_atlas,
++            &mut self.gradients,
              params,
 +            &self.bump.capacity,
 +            !self.engine.mappable_bump,
          );
          let external_resources = [ExternalResource::Image(
              *target.as_image().unwrap(),
-@@ -501,6 +644,11 @@
+@@ -501,6 +651,11 @@
              #[cfg(feature = "wgpu-profiler")]
              &mut self.profiler,
          )?;
@@ -517,10 +526,35 @@
          // N.B. This is horrible; this integration of wgpu-profiler really needs some work...
          #[cfg(feature = "wgpu-profiler")]
          {
+@@ -625,6 +780,7 @@
+         // the new atlas instead of treating them as clean cache hits.
+         self.resolver = Resolver::new();
+         self.image_atlas = None;
++        self.gradients = None;
+         self.shaders = shaders;
+         #[cfg(feature = "debug_layers")]
+         {
+@@ -740,6 +896,7 @@
+             &mut self.resolver,
+             &self.shaders,
+             &mut self.image_atlas,
++            &mut self.gradients,
+             params,
+             robust,
+         );
 --- a/src/render.rs
 +++ b/src/render.rs
-@@ -21,6 +21,8 @@
+@@ -19,8 +19,17 @@
+     Resized,
+ }
  
++/// The gradient ramps of the last render and the image that holds them, kept for as long as the
++/// ramps stay the same (rugkit patch). Without gradients it's a blank pixel.
++pub struct GradientImage {
++    pub(crate) proxy: ImageProxy,
++    pub(crate) ramps: Vec<u32>,
++}
++
  /// State for a render in progress.
  pub struct Render {
 +    /// Capacities of the bump-allocated buffers (rugkit patch).
@@ -528,9 +562,11 @@
      fine_wg_count: Option<WorkgroupSize>,
      fine_resources: Option<FineResources>,
      mask_buf: Option<ResourceProxy>,
-@@ -87,28 +89,50 @@
+@@ -86,29 +95,55 @@
+     resolver: &mut Resolver,
      shaders: &FullShaders,
      image_atlas: &mut Option<ImageProxy>,
++    gradients: &mut Option<GradientImage>,
      params: &RenderParams,
 -) -> (Recording, ResourceProxy) {
 -    render_encoding_full(scene.encoding(), resolver, shaders, image_atlas, params)
@@ -542,6 +578,7 @@
 +        resolver,
 +        shaders,
 +        image_atlas,
++        gradients,
 +        params,
 +        capacity,
 +        download_bump,
@@ -562,6 +599,7 @@
      resolver: &mut Resolver,
      shaders: &FullShaders,
      image_atlas: &mut Option<ImageProxy>,
++    gradients: &mut Option<GradientImage>,
      params: &RenderParams,
 -) -> (Recording, ResourceProxy) {
 +    capacity: &vello_encoding::BumpCapacity,
@@ -576,6 +614,7 @@
 +        resolver,
 +        shaders,
 +        image_atlas,
++        gradients,
 +        params,
 +        download_bump,
 +    );
@@ -587,7 +626,7 @@
  }
  
  impl Default for Render {
-@@ -120,6 +144,7 @@
+@@ -120,6 +155,7 @@
  impl Render {
      pub fn new() -> Self {
          Self {
@@ -595,7 +634,57 @@
              fine_wg_count: None,
              fine_resources: None,
              mask_buf: None,
-@@ -201,8 +226,13 @@
+@@ -138,6 +174,7 @@
+         resolver: &mut Resolver,
+         shaders: &FullShaders,
+         persistent_image_atlas: &mut Option<ImageProxy>,
++        gradients: &mut Option<GradientImage>,
+         params: &RenderParams,
+         robust: bool,
+     ) -> Recording {
+@@ -146,17 +183,31 @@
+         let mut packed = vec![];
+ 
+         let (layout, ramps, images) = resolver.resolve(encoding, &mut packed);
+-        let gradient_image = if ramps.height == 0 {
+-            ResourceProxy::new_image(1, 1, ImageFormat::Rgba8)
+-        } else {
+-            let data: &[u8] = bytemuck::cast_slice(ramps.data);
+-            ResourceProxy::Image(recording.upload_image(
+-                ramps.width,
+-                ramps.height,
+-                ImageFormat::Rgba8,
+-                data,
+-            ))
++        let ramps_data: &[u32] = bytemuck::cast_slice(ramps.data);
++        let gradient_image = match gradients {
++            Some(last) if last.ramps == ramps_data => last.proxy,
++            last => {
++                if let Some(last) = last.take() {
++                    recording.free_image(last.proxy);
++                }
++                let proxy = if ramps.height == 0 {
++                    ImageProxy::new(1, 1, ImageFormat::Rgba8)
++                } else {
++                    recording.upload_image(
++                        ramps.width,
++                        ramps.height,
++                        ImageFormat::Rgba8,
++                        bytemuck::cast_slice::<u32, u8>(ramps_data),
++                    )
++                };
++                *last = Some(GradientImage {
++                    proxy,
++                    ramps: ramps_data.to_vec(),
++                });
++                proxy
++            }
+         };
++        let gradient_image = ResourceProxy::Image(gradient_image);
+         let atlas_width = images.width.max(1);
+         let atlas_height = images.height.max(1);
+         let (image_atlas, atlas_proxy_action) = match persistent_image_atlas {
+@@ -201,8 +252,13 @@
          for image in images.images {
              recording.write_image(image_atlas, image.1, image.2, image.0.clone());
          }
@@ -611,7 +700,7 @@
          // HACK: The coarse workgroup counts is the number of active bins.
          if (cpu_config.workgroup_counts.coarse.0
              * cpu_config.workgroup_counts.coarse.1
-@@ -506,7 +536,7 @@
+@@ -506,7 +562,7 @@
          recording.free_resource(draw_monoid_buf);
          recording.free_resource(bin_header_buf);
          recording.free_resource(path_buf);
@@ -620,6 +709,14 @@
          let blend_spill_buf = BufferProxy::new(
              buffer_sizes.blend_spill.size_in_bytes().into(),
              "vello.blend_spill",
+@@ -619,7 +675,6 @@
+         recording.free_resource(fine.tile_buf);
+         recording.free_resource(fine.segments_buf);
+         recording.free_resource(fine.ptcl_buf);
+-        recording.free_resource(fine.gradient_image);
+         recording.free_resource(fine.info_bin_data_buf);
+         recording.free_resource(fine.blend_spill_buf);
+         // TODO: make mask buf persistent
 --- a/src/shaders.rs
 +++ b/src/shaders.rs
 @@ -42,6 +42,25 @@
@@ -686,7 +783,16 @@
  }
 --- a/src/wgpu_engine.rs
 +++ b/src/wgpu_engine.rs
-@@ -41,7 +41,15 @@
+@@ -5,6 +5,8 @@
+ use std::cell::RefCell;
+ use std::collections::hash_map::Entry;
+ use std::collections::{HashMap, HashSet};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use wgpu::{
+     BindGroup, BindGroupLayout, Buffer, BufferUsages, CommandEncoder, CommandEncoderDescriptor,
+@@ -41,7 +43,31 @@
      /// The `Texture` should have the same size as the `Image`.
      pub(crate) image_overrides: HashMap<u64, wgpu::TexelCopyTextureInfoBase<Texture>>,
      pipeline_cache: Option<PipelineCache>,
@@ -696,6 +802,22 @@
 +    pub(crate) mappable_bump: bool,
 +    /// The last recording's bump buffer, when `mappable_bump` (rugkit patch).
 +    finished_bump: Option<Buffer>,
++    /// Bind groups of earlier recordings (rugkit patch).
++    bind_groups: BindGroupCache,
++}
++
++/// Bind groups kept for recordings that use the same buffers again, which frames of a steady
++/// size do (rugkit patch). Creating them anew is a large part of the CPU time of a small frame.
++#[derive(Default)]
++struct BindGroupCache {
++    groups: HashMap<(usize, Vec<BoundResource>), (BindGroup, u64)>,
++}
++
++/// What a bind group holds on to at one binding.
++#[derive(PartialEq, Eq, Hash)]
++enum BoundResource {
++    Buffer(Buffer, u64, u64),
++    Image(TextureView),
 +}
 +
 +/// Label of Vello's bump allocator buffer.
@@ -703,7 +825,7 @@
  
  enum PipelineState {
      Compute(ComputePipeline),
-@@ -118,10 +126,66 @@
+@@ -118,10 +144,77 @@
      name: &'static str,
  }
  
@@ -763,8 +885,19 @@
 -    bufs: HashMap<BufferProperties, Vec<Buffer>>,
 -}
 +    bufs: HashMap<BufferProperties, Vec<(Buffer, u64)>>,
++    /// Buffers the CPU writes straight into, with no staging copy (rugkit patch). One is
++    /// reusable once the GPU has finished with it and it's mapped again.
++    uploads: HashMap<BufferProperties, Vec<UploadBuffer>>,
 +    /// Number of completed recordings.
 +    generation: u64,
++    /// Pooled buffers were destroyed, so bind groups may refer to buffers that are gone.
++    destroyed: bool,
++}
++
++struct UploadBuffer {
++    buffer: Buffer,
++    mapped: Arc<AtomicBool>,
++    returned: u64,
 +}
 +
 +/// Recordings an idle pooled buffer survives (about two seconds at 60 frames per second).
@@ -772,7 +905,7 @@
  
  /// The transient bind map contains short-lifetime resources.
  ///
-@@ -390,10 +454,11 @@
+@@ -390,16 +483,25 @@
          let mut free_images: HashSet<ResourceId> = HashSet::default();
          let mut transient_map = TransientBindMap::new(external_resources);
  
@@ -787,7 +920,35 @@
          for command in &recording.commands {
              match command {
                  Command::Upload(buf_proxy, bytes) => {
-@@ -484,7 +549,7 @@
+                     transient_map
+                         .bufs
+                         .insert(buf_proxy.id, TransientBuf::Cpu(bytes));
++                    // Debug layers copy and draw from uploaded buffers.
++                    if self.mappable_bump && !cfg!(feature = "debug_layers") {
++                        let buf = self
++                            .pool
++                            .upload(buf_proxy, bytes, BufferUsages::STORAGE, device);
++                        self.bind_map.insert_buf(buf_proxy, buf);
++                        continue;
++                    }
+                     // TODO: restrict VERTEX usage to "debug_layers" feature?
+                     let usage = BufferUsages::COPY_SRC
+                         | BufferUsages::COPY_DST
+@@ -417,6 +519,13 @@
+                     transient_map
+                         .bufs
+                         .insert(buf_proxy.id, TransientBuf::Cpu(bytes));
++                    if self.mappable_bump {
++                        let buf = self
++                            .pool
++                            .upload(buf_proxy, bytes, BufferUsages::UNIFORM, device);
++                        self.bind_map.insert_buf(buf_proxy, buf);
++                        continue;
++                    }
+                     let usage = BufferUsages::UNIFORM | BufferUsages::COPY_DST;
+                     // Same consideration as above
+                     let buf = self
+@@ -484,7 +593,7 @@
                          .block_copy_size(None)
                          .expect("ImageFormat must have a valid block size");
                      if let Some(overrider) = self.image_overrides.get(&image.data.id()) {
@@ -796,8 +957,12 @@
                              wgpu::TexelCopyTextureInfo {
                                  texture: &overrider.texture,
                                  mip_level: overrider.mip_level,
-@@ -564,12 +629,12 @@
+@@ -562,14 +671,16 @@
+                                 device,
+                                 queue,
                                  &mut encoder,
++                                &mut self.bind_groups,
++                                shader_id.0,
                                  &wgpu_shader.bind_group_layout,
                                  bindings,
 +                                self.mappable_bump,
@@ -812,7 +977,7 @@
                                  .with_parent(Some(&query));
                              #[cfg_attr(
                                  not(feature = "debug_layers"),
-@@ -585,7 +650,10 @@
+@@ -585,7 +696,10 @@
                              cpass.set_bind_group(0, &bind_group, &[]);
                              cpass.dispatch_workgroups(x, y, z);
                              #[cfg(feature = "wgpu-profiler")]
@@ -824,15 +989,19 @@
                          }
                      }
                  }
-@@ -615,6 +683,7 @@
+@@ -613,8 +727,11 @@
+                                 device,
+                                 queue,
                                  &mut encoder,
++                                &mut self.bind_groups,
++                                shader_id.0,
                                  &wgpu_shader.bind_group_layout,
                                  bindings,
 +                                self.mappable_bump,
                              );
                              transient_map.materialize_gpu_buf_for_indirect(
                                  &mut self.bind_map,
-@@ -623,11 +692,10 @@
+@@ -623,11 +740,10 @@
                                  queue,
                                  proxy,
                              );
@@ -846,7 +1015,7 @@
                                  .with_parent(Some(&query));
                              #[cfg_attr(
                                  not(feature = "debug_layers"),
-@@ -646,7 +714,10 @@
+@@ -646,7 +762,10 @@
                              )?;
                              cpass.dispatch_workgroups_indirect(buf, *offset);
                              #[cfg(feature = "wgpu-profiler")]
@@ -858,15 +1027,19 @@
                          }
                      }
                  }
-@@ -666,6 +737,7 @@
+@@ -664,8 +783,11 @@
+                         device,
+                         queue,
                          &mut encoder,
++                        &mut self.bind_groups,
++                        draw_params.shader_id.0,
                          &shader.bind_group_layout,
                          &draw_params.resources,
 +                        self.mappable_bump,
                      );
                      if let Some(proxy) = &draw_params.vertex_buffer {
                          transient_map.materialize_gpu_buf_for_indirect(
-@@ -678,30 +750,33 @@
+@@ -678,30 +800,33 @@
                      }
                      let render_target = transient_map
                          .materialize_external_image_for_render_pass(&draw_params.target);
@@ -924,7 +1097,7 @@
                      #[cfg(feature = "wgpu-profiler")]
                      let query = profiler
                          .begin_query(label, &mut rpass)
-@@ -750,7 +825,9 @@
+@@ -750,7 +875,9 @@
                              .get_gpu_buf(proxy.id)
                              .ok_or(Error::UnavailableBufferUsed(proxy.name, "download"))?;
                          let buf = self.pool.get_buf(proxy.size, "download", usage, device);
@@ -935,7 +1108,7 @@
                          buf
                      };
                      self.downloads.insert(proxy.id, buf);
-@@ -758,7 +835,9 @@
+@@ -758,7 +885,9 @@
                  Command::Clear(proxy, offset, size) => {
                      if let Some(buf) = self.bind_map.get_buf(*proxy) {
                          match &buf.buffer {
@@ -946,7 +1119,7 @@
                              MaterializedBuffer::Cpu(b) => {
                                  let mut slice = &mut b.borrow_mut()[*offset as usize..];
                                  if let Some(size) = size {
-@@ -780,23 +859,34 @@
+@@ -780,27 +909,44 @@
              }
          }
          #[cfg(feature = "wgpu-profiler")]
@@ -971,6 +1144,10 @@
                      name: buf.label,
                  };
 -                self.pool.bufs.entry(props).or_default().push(gpu_buf);
++                if gpu_buf.usage().contains(BufferUsages::MAP_WRITE) {
++                    self.pool.recycle_upload(props, gpu_buf);
++                    continue;
++                }
 +                let generation = self.pool.generation;
 +                self.pool
 +                    .bufs
@@ -981,10 +1158,16 @@
          }
 +        self.pool.generation += 1;
 +        self.pool.trim(POOL_MAX_AGE);
++        self.trim_bind_groups();
          for id in free_images {
              if let Some((texture, _view)) = self.bind_map.image_map.remove(&id) {
                  // TODO: have a pool to avoid needless re-allocation
-@@ -812,6 +902,59 @@
+                 texture.destroy();
++                self.bind_groups.groups.clear();
+             }
+         }
+         Ok(())
+@@ -812,6 +958,75 @@
  
      pub fn free_download(&mut self, buf: BufferProxy) {
          self.downloads.remove(&buf.id);
@@ -1023,18 +1206,34 @@
 +    /// Destroys all pooled scratch buffers (rugkit patch). They're recreated on demand.
 +    pub(crate) fn release_pool(&mut self) {
 +        self.pool.clear();
++        self.trim_bind_groups();
 +    }
 +
 +    /// Destroys the pooled buffers the last recording didn't use (rugkit patch). Returns whether
 +    /// there were any.
 +    pub(crate) fn trim_pool_to_last(&mut self) -> bool {
-+        self.pool.trim(1)
++        let trimmed = self.pool.trim(1);
++        self.trim_bind_groups();
++        trimmed
++    }
++
++    /// Forgets bind groups that may refer to destroyed buffers, and those long unused.
++    fn trim_bind_groups(&mut self) {
++        let generation = self.pool.generation;
++        if std::mem::take(&mut self.pool.destroyed) {
++            self.bind_groups.groups.clear();
++        } else if generation.is_multiple_of(POOL_MAX_AGE) {
++            self.bind_groups
++                .groups
++                .retain(|_, (_, used)| generation - *used < POOL_MAX_AGE);
++        }
 +    }
 +
 +    /// Destroys a persistent image (rugkit patch). The next recording must use a new proxy.
 +    pub(crate) fn release_image(&mut self, proxy: ImageProxy) {
 +        if let Some((texture, _view)) = self.bind_map.image_map.remove(&proxy.id) {
 +            texture.destroy();
++            self.bind_groups.groups.clear();
 +        }
 +    }
 +
@@ -1044,7 +1243,7 @@
      }
  
      fn create_bind_group_layout_entries(
-@@ -1017,7 +1160,7 @@
+@@ -1017,7 +1232,7 @@
              name,
          };
          if let Some(buf_vec) = self.bufs.get_mut(&props)
@@ -1053,10 +1252,64 @@
          {
              return buf;
          }
-@@ -1027,6 +1170,42 @@
+@@ -1027,6 +1242,117 @@
              usage,
              mapped_at_creation: false,
          })
++    }
++
++    /// A buffer holding `bytes`, written by the CPU in place (rugkit patch).
++    fn upload(
++        &mut self,
++        proxy: &BufferProxy,
++        bytes: &[u8],
++        usage: BufferUsages,
++        device: &Device,
++    ) -> Buffer {
++        let props = BufferProperties {
++            size: Self::size_class(proxy.size, SIZE_CLASS_BITS),
++            usages: usage | BufferUsages::MAP_WRITE,
++            name: proxy.name,
++        };
++        let reused = self.uploads.get_mut(&props).and_then(|bufs| {
++            let ready = bufs
++                .iter()
++                .rposition(|b| b.mapped.load(Ordering::Acquire))?;
++            Some(bufs.swap_remove(ready).buffer)
++        });
++        let buffer = reused.unwrap_or_else(|| {
++            device.create_buffer(&wgpu::BufferDescriptor {
++                label: Some(proxy.name),
++                size: props.size,
++                usage: props.usages,
++                mapped_at_creation: true,
++            })
++        });
++        buffer
++            .slice(..bytes.len() as u64)
++            .get_mapped_range_mut()
++            .expect("the buffer is mapped")
++            .copy_from_slice(bytes);
++        buffer.unmap();
++        buffer
++    }
++
++    /// Takes back an upload buffer that a submitted recording uses, and maps it again for when
++    /// the GPU is done (rugkit patch).
++    fn recycle_upload(&mut self, props: BufferProperties, buffer: Buffer) {
++        let mapped = Arc::new(AtomicBool::new(false));
++        let done = mapped.clone();
++        buffer
++            .slice(..)
++            .map_async(wgpu::MapMode::Write, move |result| {
++                done.store(result.is_ok(), Ordering::Release);
++            });
++        let returned = self.generation;
++        self.uploads.entry(props).or_default().push(UploadBuffer {
++            buffer,
++            mapped,
++            returned,
++        });
 +    }
 +
 +    /// Destroys buffers that haven't been reused for `max_age` recordings. Returns whether there
@@ -1064,6 +1317,17 @@
 +    fn trim(&mut self, max_age: u64) -> bool {
 +        let generation = self.generation;
 +        let mut destroyed = false;
++        self.uploads.retain(|_, bufs| {
++            bufs.retain(|upload| {
++                let keep = generation.saturating_sub(upload.returned) <= max_age;
++                if !keep {
++                    upload.buffer.destroy();
++                    destroyed = true;
++                }
++                keep
++            });
++            !bufs.is_empty()
++        });
 +        self.bufs.retain(|_, bufs| {
 +            bufs.retain(|(buf, returned)| {
 +                let keep = generation.saturating_sub(*returned) <= max_age;
@@ -1075,6 +1339,7 @@
 +            });
 +            !bufs.is_empty()
 +        });
++        self.destroyed |= destroyed;
 +        destroyed
 +    }
 +
@@ -1085,6 +1350,10 @@
 +                buf.destroy();
 +            }
 +        }
++        for upload in self.uploads.drain().flat_map(|(_, bufs)| bufs) {
++            upload.buffer.destroy();
++        }
++        self.destroyed = true;
 +    }
 +
 +    /// Bytes held by pooled buffers.
@@ -1092,23 +1361,30 @@
 +        self.bufs
 +            .iter()
 +            .map(|(props, bufs)| props.size * bufs.len() as u64)
++            .chain(
++                self.uploads
++                    .iter()
++                    .map(|(props, bufs)| props.size * bufs.len() as u64),
++            )
 +            .sum()
      }
  
      /// Quantize a size up to the nearest size class.
-@@ -1118,9 +1297,10 @@
+@@ -1118,9 +1444,12 @@
          pool: &mut ResourcePool,
          device: &Device,
          queue: &Queue,
 -        encoder: &mut CommandEncoder,
 +        encoder: &mut PassEncoder,
++        cache: &mut BindGroupCache,
++        shader: usize,
          layout: &BindGroupLayout,
          bindings: &[ResourceProxy],
 +        mappable_bump: bool,
      ) -> BindGroup {
          for proxy in bindings {
              match proxy {
-@@ -1136,14 +1316,21 @@
+@@ -1136,14 +1465,21 @@
                      match bind_map.buf_map.entry(proxy.id) {
                          Entry::Vacant(v) => {
                              // TODO: only some buffers will need indirect & vertex, but does it hurt?
@@ -1136,3 +1412,60 @@
                              }
                              v.insert(BindMapBuffer {
                                  buffer: MaterializedBuffer::Gpu(buf),
+@@ -1191,6 +1527,38 @@
+                 }
+             }
+         }
++        // External images, like the one being drawn into, are new to every recording.
++        let key = (!bindings.iter().any(|proxy| match proxy {
++            ResourceProxy::Image(proxy) => self.images.contains_key(&proxy.id),
++            _ => false,
++        }))
++        .then(|| {
++            let buffer = |proxy: &BufferProxy| match self.bufs.get(&proxy.id) {
++                Some(TransientBuf::Gpu(b)) => (*b).clone(),
++                _ => bind_map.get_gpu_buf(proxy.id).unwrap().clone(),
++            };
++            let resources = bindings
++                .iter()
++                .map(|proxy| match proxy {
++                    ResourceProxy::Buffer(proxy) => BoundResource::Buffer(buffer(proxy), 0, 0),
++                    ResourceProxy::BufferRange {
++                        proxy,
++                        offset,
++                        size,
++                    } => BoundResource::Buffer(buffer(proxy), *offset, *size),
++                    ResourceProxy::Image(proxy) => {
++                        BoundResource::Image(bind_map.image_map[&proxy.id].1.clone())
++                    }
++                })
++                .collect();
++            (shader, resources)
++        });
++        if let Some(key) = &key
++            && let Some((group, used)) = cache.groups.get_mut(key)
++        {
++            *used = pool.generation;
++            return group.clone();
++        }
+         let entries = bindings
+             .iter()
+             .enumerate()
+@@ -1237,11 +1605,15 @@
+                 }
+             })
+             .collect::<Vec<_>>();
+-        device.create_bind_group(&wgpu::BindGroupDescriptor {
++        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+             label: None,
+             layout,
+             entries: &entries,
+-        })
++        });
++        if let Some(key) = key {
++            cache.groups.insert(key, (group.clone(), pool.generation));
++        }
++        group
+     }
+ 
+     fn create_cpu_resources(

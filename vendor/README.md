@@ -33,7 +33,10 @@ until a new one needs their place.
 
 The engine also opens a compute pass for every dispatch. wgpu records each pass, and the
 barriers before it, as separate native command buffers, so every frame paid for dozens of
-them in CPU time and Metal's per-command-buffer memory.
+them in CPU time and Metal's per-command-buffer memory. Nothing else is carried over from
+one frame to the next either: each frame stages its uploads in new buffers, creates every bind
+group and recreates the gradient texture, which for a small frame costs more CPU time than
+encoding the work.
 
 ## What changed
 
@@ -66,10 +69,13 @@ them in CPU time and Metal's per-command-buffer memory.
   does with `debug_layers`. Consecutive dispatches share one compute pass, which ends only
   when a copy or clear comes between them (each dispatch is its own usage scope, so wgpu
   still orders their reads and writes). With the `wgpu-profiler` feature each dispatch keeps
-  its own pass, which its timings need.
+  its own pass, which its timings need. Also with `MAPPABLE_PRIMARY_BUFFERS`, the scene and
+  config are written straight into mapped buffers that are reused once the GPU is done with
+  them. Bind groups are cached by the resources they bind, and forgotten when one of those is
+  destroyed or after 120 to 240 frames unused.
 - **`vello` `render.rs`:** passes the capacity into the render config and always returns
   the bump buffer so it can be read back. Coarse rasterization runs in robust mode when
-  the copy fallback is used.
+  the copy fallback is used. The gradient texture is kept while the gradients stay the same.
 
 An overflowing vello frame aborts its fine pass, so the target keeps the previous frame's
 pixels. With one persistent render target (what `rugkit-shell` uses for frames that follow
