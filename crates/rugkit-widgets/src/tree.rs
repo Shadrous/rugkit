@@ -1,9 +1,9 @@
 //! The retained node tree: layout, animation stepping, painting, hit-testing and accessibility.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
-use rugkit_layout::{LayoutId, LayoutStyle, LayoutTree};
+use rugkit_layout::{Direction, LayoutId, LayoutStyle, LayoutTree};
 use rugkit_reactive::Signal;
 use rugkit_render::{Brush, Color, Painter, Point, Rect, Shadow, Size, TextStyle, Transform, Vec2};
 use rugkit_shell::{
@@ -48,11 +48,24 @@ pub(crate) enum PointerKind {
 /// Custom draw callback for icons, images, checkboxes, toggles, sliders, canvas and tables.
 pub(crate) type CustomPaint = Rc<dyn Fn(&mut Painter<'_>, Rect, Color)>;
 pub(crate) type DragHandler = Rc<dyn Fn(Point, Rect)>;
-pub(crate) type PointerHandler = Rc<dyn Fn(PointerKind, Point, Rect, Modifiers)>;
+/// Called with the pointer position and the node's frame in the node's painted coordinates, the
+/// modifier keys, and the pointer position in the window.
+pub(crate) type PointerHandler = Rc<dyn Fn(PointerKind, Point, Rect, Modifiers, Point)>;
+/// Called with the position of a secondary press in the window.
+pub(crate) type ContextHandler = Rc<dyn Fn(Point)>;
 pub(crate) type KeyHandler = Rc<dyn Fn(&ShellKey, Modifiers) -> bool>;
 pub(crate) type ScrollHandler = Rc<dyn Fn(Vec2)>;
 pub(crate) type CheckedGetter = Rc<dyn Fn() -> bool>;
 pub(crate) type NumericGetter = Rc<dyn Fn() -> (f64, f64, f64)>;
+
+/// What to do with keyboard focus at the next opportunity.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FocusRequest {
+    Focus,
+    /// Focus, and select a text field's text.
+    Select,
+    Blur,
+}
 
 /// What a node draws besides its box.
 pub(crate) enum Content {
@@ -162,6 +175,12 @@ pub(crate) struct Node {
     pub scroll_max: f64,
     /// Optional hover tooltip text.
     pub tooltip: Option<String>,
+    /// Handles a secondary press on this node that nothing inside it handles.
+    pub on_context: Option<ContextHandler>,
+    /// Places a corner of this node at a point in the window, keeping it inside its parent.
+    pub float_at: Option<Point>,
+    /// The next layout puts this node and its children in place without animating them there.
+    pub snap_layout: bool,
 }
 
 impl Node {
@@ -196,6 +215,8 @@ pub(crate) struct Tree {
     pub active_modal: Option<NodeId>,
     pub has_modal: bool,
     pub needs_layout: bool,
+    /// A change of keyboard focus asked for by code, for [`crate::Ui`] to carry out.
+    pub focus_request: Option<(NodeId, FocusRequest)>,
     /// Something changed since the last frame.
     pub needs_frame: bool,
     /// Wakes the shell event loop when a reactive effect dirties the tree outside input.
@@ -211,6 +232,7 @@ impl Tree {
             active_modal: None,
             has_modal: false,
             needs_layout: true,
+            focus_request: None,
             needs_frame: true,
             waker: None,
         }
@@ -227,6 +249,11 @@ impl Tree {
         }
     }
 
+    pub fn request_focus(&mut self, id: NodeId, request: FocusRequest) {
+        self.focus_request = Some((id, request));
+        self.mark_needs_frame();
+    }
+
     /// Removes all nodes and resets layout (preserving the attached `waker`), used on hot-reload.
     pub fn clear(&mut self) {
         self.nodes.clear();
@@ -234,6 +261,7 @@ impl Tree {
         self.root = None;
         self.active_modal = None;
         self.has_modal = false;
+        self.focus_request = None;
         self.needs_layout = true;
         self.needs_frame = true;
     }
@@ -270,6 +298,9 @@ impl Tree {
                 clip: false,
                 scroll_max: 0.0,
                 tooltip: None,
+                on_context: None,
+                float_at: None,
+                snap_layout: false,
             }
         })
     }
@@ -377,24 +408,23 @@ impl Tree {
                 }
             },
         );
-        self.place(root, Point::ZERO);
+        self.place(root, Point::ZERO, false);
         self.needs_layout = false;
     }
 
-    fn place(&mut self, id: NodeId, parent_origin: Point) {
+    fn place(&mut self, id: NodeId, parent_origin: Point, snap: bool) {
         if self.nodes[id].style.hidden {
             return;
         }
         let r = self.layout.rect(self.nodes[id].layout);
-        let frame = Rect::from_xywh(
-            parent_origin.x + r.x,
-            parent_origin.y + r.y,
-            r.width,
-            r.height,
-        );
+        let origin = self
+            .floating_origin(id, Size::new(r.width, r.height))
+            .unwrap_or(Point::new(parent_origin.x + r.x, parent_origin.y + r.y));
+        let frame = Rect::from_xywh(origin.x, origin.y, r.width, r.height);
         let node = &mut self.nodes[id];
+        let snap = std::mem::take(&mut node.snap_layout) || snap;
         Node::animate(
-            node.laid_out && !node.modal_backdrop,
+            node.laid_out && !node.modal_backdrop && !snap,
             &mut node.visual.frame,
             frame,
         );
@@ -402,7 +432,7 @@ impl Tree {
         let children = node.children.clone();
         let clip_content = node.clip_content;
         for &child in &children {
-            self.place(child, frame.origin());
+            self.place(child, frame.origin(), snap);
         }
         if clip_content {
             let mut max_bottom = frame.y0;
@@ -418,6 +448,35 @@ impl Tree {
             let clamped = node.visual.scroll_y.target().clamp(0.0, node.scroll_max);
             node.visual.scroll_y.set_target(clamped);
         }
+    }
+
+    /// Where a floating node of `size` goes: down and towards the reading direction from its
+    /// point, or the other way where it would leave its parent.
+    fn floating_origin(&self, id: NodeId, size: Size) -> Option<Point> {
+        const MARGIN: f64 = 8.0;
+        let node = &self.nodes[id];
+        let at = inverse_point(self.ancestor_transform(id)?, node.float_at?)?;
+        let bounds = self.nodes[node.parent?].visual.frame.target();
+        let along = |at: f64, size: f64, lo: f64, hi: f64, forwards: bool| {
+            let (after, before) = (at, at - size);
+            let fits = |start: f64| start >= lo + MARGIN && start + size <= hi - MARGIN;
+            let (first, second) = if forwards {
+                (after, before)
+            } else {
+                (before, after)
+            };
+            let start = if fits(first) || !fits(second) {
+                first
+            } else {
+                second
+            };
+            start.min(hi - MARGIN - size).max(lo + MARGIN)
+        };
+        let forwards = node.style.direction == Direction::Ltr;
+        Some(Point::new(
+            along(at.x, size.width, bounds.x0, bounds.x1, forwards),
+            along(at.y, size.height, bounds.y0, bounds.y1, true),
+        ))
     }
 
     /// Advances every animation. Returns `true` while anything is still moving.
@@ -730,6 +789,12 @@ impl Tree {
         self.hit_at(point, HitKind::Scroll)
     }
 
+    /// The handler of the innermost node under `point` that handles secondary presses.
+    pub fn context_at(&self, point: Point) -> Option<ContextHandler> {
+        let id = self.hit_at(point, HitKind::Context)?;
+        self.nodes[id].on_context.clone()
+    }
+
     /// Finds the innermost node with a tooltip under `point`, in window coordinates.
     pub fn tooltip_at(&self, point: Point) -> Option<(String, Rect)> {
         let id = self.hit_at(point, HitKind::Tooltip)?;
@@ -781,7 +846,9 @@ impl Tree {
             return None;
         }
         let matches = match kind {
-            HitKind::Pointer => node.interaction.is_some() || node.role == Some(Role::Dialog),
+            HitKind::Pointer => {
+                node.interaction.is_some() || matches!(node.role, Some(Role::Dialog | Role::Menu))
+            }
             HitKind::Scroll => {
                 node.clip_content
                     || node
@@ -791,6 +858,7 @@ impl Tree {
             }
             HitKind::Tooltip => node.tooltip.is_some(),
             HitKind::Draggable => node.draggable,
+            HitKind::Context => node.on_context.is_some(),
         };
         matches.then_some(id)
     }
@@ -881,7 +949,8 @@ impl Tree {
                 | Role::Switch
                 | Role::RadioButton
                 | Role::ComboBox
-                | Role::Tab),
+                | Role::Tab
+                | Role::MenuItem),
             ) => {
                 let mut a = A11yNode::new(id.to_a11y(), role, bounds);
                 a.label = node
@@ -977,6 +1046,7 @@ enum HitKind {
     Scroll,
     Tooltip,
     Draggable,
+    Context,
 }
 
 fn inverse_point(transform: Transform, point: Point) -> Option<Point> {
@@ -1045,7 +1115,21 @@ fn paint_elevation(
 #[derive(Clone)]
 pub(crate) struct TreeHandle(Rc<RefCell<Tree>>);
 
+/// A [`TreeHandle`] for closures stored in the tree itself, which would otherwise keep it alive.
+#[derive(Clone)]
+pub(crate) struct WeakTreeHandle(Weak<RefCell<Tree>>);
+
+impl WeakTreeHandle {
+    pub fn upgrade(&self) -> Option<TreeHandle> {
+        self.0.upgrade().map(TreeHandle)
+    }
+}
+
 impl TreeHandle {
+    pub fn downgrade(&self) -> WeakTreeHandle {
+        WeakTreeHandle(Rc::downgrade(&self.0))
+    }
+
     pub fn new() -> Self {
         Self(Rc::new(RefCell::new(Tree::new())))
     }

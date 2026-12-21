@@ -7,7 +7,7 @@
 //!
 //! - **Views** are plain Rust builder chains ([`text`], [`button`], [`text_input`], [`checkbox`],
 //!   [`toggle`], [`slider`], [`radio`], [`select`], [`tabs`], [`scroll`], [`virtual_list`],
-//!   [`modal`], [`popover`], [`tooltip`], [`row`], [`column()`], [`grid`], [`zstack`]), built
+//!   [`modal`], [`popover`], [`popover_at`], [`context_menu`], [`tooltip`], [`row`], [`column()`], [`grid`], [`zstack`]), built
 //!   once into a retained tree. [`keyed`] children retain their widgets as data changes.
 //! - **State** lives in Copy [`Signal`]s. Closures that read signals keep exactly the
 //!   affected nodes up to date.
@@ -54,14 +54,16 @@ pub use rugkit_shell::{
 #[cfg(feature = "images")]
 pub use rugkit_widgets::images;
 pub use rugkit_widgets::{
-    Align, Animated, AnyView, Button, CanvasView, CellAlign, Checkbox, Children, Column, Direction,
-    DirectionScope, Harness, HitRegions, Image, ImageSource, Insets, IntoProp, Justify, ListScroll,
-    Modal, Motion, Popover, Prop, Radii, Radio, Resource, ResourceState, Scroll, Select,
-    SelectionMode, Slider, SnapshotOutcome, SortDirection, Spacing, Spring, Stack, Table, Tabs,
-    Text, TextInput, Theme, ThemeScope, Toggle, Tooltip, TypeScale, Ui, View, VirtualList, button,
-    canvas, check_snapshot, checkbox, column, direction_scope, grid, image, keyed, modal, popover,
-    radio, resource, row, scroll, select, set_appearance, set_theme, slider, spawn, table, tabs,
-    text, text_input, theme, theme_scope, toggle, tooltip, virtual_list, zstack,
+    Align, Animated, AnyView, Button, CanvasView, CellAlign, Checkbox, Children, Column,
+    ContextItem, ContextMenu, Direction, DirectionScope, FocusHandle, Harness, HitRegions, Image,
+    ImageSource, Insets, IntoProp, Justify, ListScroll, Modal, Motion, Popover, PopoverAt, Prop,
+    Radii, Radio, Resource, ResourceState, RowPress, Scroll, Select, SelectionMode, Slider,
+    SnapshotOutcome, SortDirection, Spacing, Spring, Stack, Table, Tabs, Text, TextInput, Theme,
+    ThemeScope, Toggle, Tooltip, TypeScale, Ui, View, VirtualList, button, canvas, check_snapshot,
+    checkbox, column, context_item, context_menu, context_separator, direction_scope, grid, image,
+    keyed, modal, popover, popover_at, radio, resource, row, scroll, select, set_appearance,
+    set_theme, slider, spawn, table, tabs, text, text_input, theme, theme_scope, toggle, tooltip,
+    virtual_list, zstack,
 };
 #[cfg(feature = "icons")]
 pub use rugkit_widgets::{Icon, IconName, icon};
@@ -87,14 +89,15 @@ pub fn launch_reloadable<S: 'static, V: View>(
 pub mod prelude {
     pub use crate::{
         Align, App, Appearance, Brush, CellAlign, Color, ColorScheme, Column, Direction,
-        FontFamily, FontWeight, FrameInfo, FrameStats, HitRegions, ImageData, ImageFit, Insets,
-        Justify, Key, ListScroll, MenuBar, MenuItem, Modifiers, Painter, Path, Point, Rect,
-        Resource, ResourceState, Role, SelectionMode, Shadow, Shortcut, Signal, Size,
-        SortDirection, Spring, StandardMenuItem, Submenu, TextStyle, Theme, Vec2, View,
-        WindowOptions, WindowSpec, batch, button, canvas, checkbox, column, direction_scope,
-        effect, grid, image, keyed, memo, modal, popover, radio, resource, row, scroll, select,
-        set_theme, signal, slider, spawn, table, tabs, text, text_input, theme, theme_scope,
-        toggle, tooltip, virtual_list, zstack,
+        FocusHandle, FontFamily, FontWeight, FrameInfo, FrameStats, HitRegions, ImageData,
+        ImageFit, Insets, Justify, Key, ListScroll, MenuBar, MenuItem, Modifiers, Painter, Path,
+        Point, PointerButton, Rect, Resource, ResourceState, Role, RowPress, SelectionMode, Shadow,
+        Shortcut, Signal, Size, SortDirection, Spring, StandardMenuItem, Submenu, TextStyle, Theme,
+        Vec2, View, WindowOptions, WindowSpec, batch, button, canvas, checkbox, column,
+        context_item, context_menu, context_separator, direction_scope, effect, grid, image, keyed,
+        memo, modal, popover, popover_at, radio, resource, row, scroll, select, set_theme, signal,
+        slider, spawn, table, tabs, text, text_input, theme, theme_scope, toggle, tooltip,
+        virtual_list, zstack,
     };
     #[cfg(feature = "icons")]
     pub use crate::{IconName, icon};

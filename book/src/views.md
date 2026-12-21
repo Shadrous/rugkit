@@ -6,6 +6,7 @@ Views in rugkit are plain Rust builder chains that implement `View`. They are bu
 
 - `row((a, b, c)).gap(12.0)` — horizontal flexbox (automatically mirrors in RTL).
 - `column((a, b, c)).gap(12.0)` — vertical flexbox.
+- `.fill_width()`, `.fill_height()` and `.grow(1.0)` on any child make it fill its parent or take the space left over. For `.fill_height()` the parent needs a height of its own, or one that fills or grows into *its* parent.
 - `grid(3, (...)).gap(14.0)` — equal-column CSS Grid.
 - `zstack((base, overlay))` — stacked layers (used for modals and badges). The first child sizes the stack; later children fill it.
 - `scroll(child).height(400.0)` — clipped scroll viewport with spring scrolling.
@@ -47,9 +48,9 @@ Run `cargo run --release --example keyed_tasks` to try editing, inserting, remov
 
 - `text`, `button`, `text_input` (single-line & `.multiline()`, with CJK IME & clipboard)
 - `checkbox`, `toggle`, `slider`, `radio`, `select`, `tabs`
-- `modal`, `popover`, `tooltip`, `image`, `icon(IconName::...)`
+- `modal`, `popover`, `popover_at`, `context_menu`, `tooltip`, `image`, `icon(IconName::...)`
 
-Buttons are primary (accent fill with gloss and glow) by default. `.secondary()` gives a surface fill with a soft shadow, and `.flat()` a plain fill with no shadow, gloss or border, which suits toolbars and media controls. `.tint(color)` sets the fill, `.icon(IconName::Play, 24.0)` adds a leading icon (`button("")` with an icon is icon-only), and `.label_size(18.0)`, `.label_weight(...)` and `.label_color(...)` style the label.
+Buttons are primary (accent fill with gloss and glow) by default. `.secondary()` gives a surface fill with a soft shadow, and `.flat()` a plain fill with no shadow, gloss or border, which suits toolbars and media controls. `.tint(color)` sets the fill (static or reactive), `.icon(IconName::Play, 24.0)` adds a leading icon (`button("")` with an icon is icon-only), `.leading(view)` puts any view before the label, and `.label_size(18.0)`, `.label_weight(...)` and `.label_color(...)` style the label.
 
 ## Text editing and dialogs
 
@@ -64,6 +65,53 @@ enabled control, or the dialog itself if it has no focusable controls. While ope
 responds to keyboard focus, accessibility actions, and pointer input. Escape or a click on the
 backdrop closes it and returns focus to the previous control when it is still available.
 Use `.a11y_label(...)` to name the dialog for screen readers.
+
+## Moving focus from code
+
+Give a widget a `FocusHandle` to focus it from anywhere, for example from a Find menu item with the
+shortcut `⌘F`:
+
+```rust
+let search = FocusHandle::new();
+let field = search.clone();
+let ui = Ui::new(move || text_input(query).placeholder("Search").focus_handle(&field))
+    .on_menu_action(move |id| {
+        if id == "find" {
+            search.focus_and_select(); // typing replaces the old query
+        }
+    });
+```
+
+`focus()` leaves the caret where it was, `blur()` gives focus up, and `is_focused()` is reactive.
+A widget that's disabled, hidden or behind an open dialog doesn't take focus.
+
+## Context menus and popovers at a point
+
+`context_menu(at, items)` floats a menu over the page at the point in the signal `at`, and
+`popover_at(at, content)` does the same with any view. Put them in a `zstack` over the page and set
+`at` from `.on_context_menu(|point| ...)`, which every widget has. The innermost widget with a
+handler gets the press.
+
+```rust
+let at = signal(None);
+zstack((
+    page().on_context_menu(move |point| at.set(Some(point))),
+    context_menu(
+        at,
+        vec![
+            context_item("Rename").on_click(rename),
+            context_separator(),
+            context_item("Delete").destructive().disabled(move || locked.get()).on_click(delete),
+        ],
+    ),
+))
+```
+
+Both stay inside the window, opening up or to the left where there's no room. A press elsewhere or
+Escape closes them (and sets `at` to `None`), and focus returns to where it was. Arrow keys, Home
+and End move through a menu, Enter or Space chooses, and screen readers see a menu with its items.
+Modifiers such as `.width(...)` apply to the card. For menus on list rows, see
+[Virtualised lists](#virtualised-lists).
 
 ## Clipping and elided text
 
@@ -104,7 +152,20 @@ virtual_list(songs.len(), 72.0, move |p, i, rect| { /* draw row i */ })
 scroll.scroll_to_fraction(0.5);
 ```
 
-`.hover_background(color)` fills the row under the pointer before the row is drawn. `.on_row_click(|index| ...)` reports the row a primary click pressed and released on, counting scrolled rows; clicks below the last row are ignored. `.scroll_position(ListScroll)` shares the scroll offset so code can read it (`offset()`, which is reactive) or set it (`set_offset`, `scroll_to_fraction`). The list also scrolls with the wheel, trackpad and arrow keys. To show thumbnails in rows, call `rugkit::images::load_image` from the row painter; it returns at once, and the window redraws when the image is ready.
+`.hover_background(color)` fills the row under the pointer before the row is drawn. `.on_row_click(|index| ...)` reports the row a primary click pressed and released on, counting scrolled rows; clicks below the last row are ignored. `.scroll_position(ListScroll)` shares the scroll offset so code can read it (`offset()`, which is reactive) or set it (`set_offset`, `scroll_to_fraction`).
+
+For anything beyond choosing a row, `.on_row_press(|press| ...)` reports every button as it goes down, with the modifier keys, the position within the row (and the row's size, to tell which column or drawn button was hit) and the position in the window, ready for a context menu:
+
+```rust
+virtual_list(songs.len(), 72.0, draw_row).on_row_press(move |press| {
+    if press.button == PointerButton::Secondary {
+        chosen.set(press.index);
+        menu_at.set(Some(press.window_position));
+    }
+})
+```
+
+The list also scrolls with the wheel, trackpad and arrow keys. To show thumbnails in rows, call `rugkit::images::load_image` from the row painter; it returns at once, and the window redraws when the image is ready.
 
 ## Virtualised `Table`
 
@@ -124,4 +185,4 @@ table(rows, cols).selection_mode(SelectionMode::Multiple)
 
 ## Reactive `Canvas`
 
-`canvas(|p, rect| { ... })` gives you direct access to rugkit's `Painter` (paths, fills, strokes, gradients, text, images, clipping, opacity). Any `Signal` or `Memo` read inside the draw closure is automatically tracked via `Tracker`, so the canvas redraws whenever your data changes. Pair it with `HitRegions<T>` for effortless chart hover and click hit-testing.
+`canvas(|p, rect| { ... })` gives you direct access to rugkit's `Painter` (paths, fills, strokes, gradients, text, images, clipping, opacity). Any `Signal` or `Memo` read inside the draw closure is automatically tracked via `Tracker`, so the canvas redraws whenever your data changes. Pair it with `HitRegions<T>` for effortless chart hover and click hit-testing. A canvas is 320×200 by default; `.width(...)`, `.height(...)`, `.fill_width()`, `.fill_height()` and `.grow(...)` change that.

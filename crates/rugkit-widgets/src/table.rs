@@ -467,7 +467,7 @@ impl<T: Clone + 'static> View for Table<T> {
                 focusable: true,
                 on_click: None,
                 on_drag: None,
-                on_pointer: Some(Rc::new(move |kind, pt, rect, mods: Modifiers| {
+                on_pointer: Some(Rc::new(move |kind, pt, rect, mods: Modifiers, _| {
                     let widths = col_widths.get_untracked();
                     match kind {
                         PointerKind::Move => {

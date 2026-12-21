@@ -275,6 +275,12 @@ Order: vertical slice first. Prove that the "slick" feel works on a few widgets 
   - **Options for the owner, not done:** redraw only what changed (the one lever that could bring ticking well under 1%, but large: vello has no partial redraw); keep scratch while ticking (0.1 point less CPU, about 15–20 MB more).
   - **For other apps:** `TextStyle` has a new public field, so code that builds it as a struct literal must set it. `ImageData` equality now means the same size and pixels, and its `Debug` prints only the size. The first frame after a lone frame or an idle spell waits for the GPU once (a checked render).
 
+- **Gaps found by using rugkit** (2026-12-21). Each fix has a test that fails without it.
+  - *Looks:* elevated surfaces cast `Theme::shadow`, dark in both modes, instead of the ink colour, which glowed in dark mode. A background, border, elevation, shadow tint or scale set on a button or text field survives its hover, press and focus styling. `text()` honours padding, `text_input()` has `family()`, `Button::tint()` can be reactive, and `.fill_height()` works on any widget, canvases and lists included.
+  - *Accessibility:* a button is named by its label, not by its leading icon's text, and `.a11y_hidden()` leaves decoration out.
+  - *Input:* `virtual_list` reports presses of any button with the position in the row and window (`on_row_press`). `.on_context_menu()` on any widget, with `context_menu` and `popover_at` floating at a point. `FocusHandle` moves focus from code.
+  - *For other apps:* `Theme` has a new public field, `shadow`, and `Role` has `Menu` and `MenuItem`, so code that builds a `Theme` field by field or matches every `Role` must be updated.
+
 ## Open questions
 - A logo, and whether to move the repo to a GitHub organisation.
 - The actual design tokens of the bold/playful language (palette, radii, spring presets), worked out visually during M1.

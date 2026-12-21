@@ -23,6 +23,8 @@ mod async_rt;
 mod canvas;
 mod common;
 mod controls;
+mod floating;
+mod focus;
 #[cfg(test)]
 mod gap_tests;
 mod harness;
@@ -46,10 +48,14 @@ mod widgets;
 pub use async_rt::{Resource, ResourceState, resource, spawn};
 pub use canvas::{CanvasView, HitRegions, canvas};
 pub use controls::{
-    Checkbox, ListScroll, Modal, Popover, Radio, Scroll, Select, Slider, Tabs, Toggle, Tooltip,
-    VirtualList, checkbox, modal, popover, radio, scroll, select, slider, tabs, toggle, tooltip,
-    virtual_list,
+    Checkbox, ListScroll, Modal, Popover, Radio, RowPress, Scroll, Select, Slider, Tabs, Toggle,
+    Tooltip, VirtualList, checkbox, modal, popover, radio, scroll, select, slider, tabs, toggle,
+    tooltip, virtual_list,
 };
+pub use floating::{
+    ContextItem, ContextMenu, PopoverAt, context_item, context_menu, context_separator, popover_at,
+};
+pub use focus::FocusHandle;
 pub use harness::Harness;
 #[cfg(feature = "icons")]
 pub use icons::{Icon, IconName, icon};

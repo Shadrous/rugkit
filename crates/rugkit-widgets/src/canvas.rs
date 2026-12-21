@@ -190,7 +190,7 @@ impl View for CanvasView {
                     focusable: false,
                     on_click: None,
                     on_drag: None,
-                    on_pointer: Some(Rc::new(move |kind, pt, rect, _| {
+                    on_pointer: Some(Rc::new(move |kind, pt, rect, _, _| {
                         let local = Point::new(pt.x - rect.x0, pt.y - rect.y0);
                         match kind {
                             PointerKind::Move => {

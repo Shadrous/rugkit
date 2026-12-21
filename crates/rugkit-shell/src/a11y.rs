@@ -48,6 +48,10 @@ pub enum Role {
     Image,
     /// A tooltip popup.
     Tooltip,
+    /// A menu floating over the page.
+    Menu,
+    /// An item of a menu.
+    MenuItem,
 }
 
 /// One node in the accessibility tree.
@@ -166,6 +170,8 @@ fn node_to_accesskit(n: &A11yNode, scale: f64) -> accesskit::Node {
         Role::ScrollView => accesskit::Role::ScrollView,
         Role::Image => accesskit::Role::Image,
         Role::Tooltip => accesskit::Role::Tooltip,
+        Role::Menu => accesskit::Role::Menu,
+        Role::MenuItem => accesskit::Role::MenuItem,
     };
     let mut node = accesskit::Node::new(role);
     if let Some(label) = &n.label {
@@ -218,7 +224,8 @@ fn node_to_accesskit(n: &A11yNode, scale: f64) -> accesskit::Node {
         | Role::Switch
         | Role::RadioButton
         | Role::ComboBox
-        | Role::Tab => {
+        | Role::Tab
+        | Role::MenuItem => {
             node.add_action(accesskit::Action::Click);
         }
         Role::TextInput => {

@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use rugkit_layout::{Align, Axis, Insets, Justify, LayoutStyle, Length};
 use rugkit_reactive::{Signal, signal};
-use rugkit_render::{Color, FontWeight, Painter, Path, Point, Rect, TextStyle, Vec2};
-use rugkit_shell::{Key, PointerButton, Role};
+use rugkit_render::{Color, FontWeight, Painter, Path, Point, Rect, Size, TextStyle, Vec2};
+use rugkit_shell::{Key, Modifiers, PointerButton, Role};
 
 use crate::common::{Common, common_modifiers};
 use crate::prop::{IntoProp, Prop};
@@ -908,6 +908,25 @@ impl ListScroll {
     }
 }
 
+/// A pointer button pressed on a row of a list, for [`VirtualList::on_row_press`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct RowPress {
+    /// The row.
+    pub index: usize,
+    /// The button that was pressed.
+    pub button: PointerButton,
+    /// The modifier keys held at the time.
+    pub modifiers: Modifiers,
+    /// The pointer's position from the row's top-left corner. Together with `row_size` it
+    /// tells which part of the row was pressed, such as a column or a button drawn in it.
+    pub position: Point,
+    /// The row's size.
+    pub row_size: Size,
+    /// The pointer's position in the window, for opening a [`context_menu`](crate::context_menu)
+    /// or [`popover_at`](crate::popover_at) there.
+    pub window_position: Point,
+}
+
 /// A virtualised list that renders only visible rows (smooth at 100k+ items).
 /// Created with [`virtual_list`].
 ///
@@ -920,6 +939,7 @@ pub struct VirtualList {
     scroll: Option<ListScroll>,
     hover_background: Option<Prop<Color>>,
     on_row_click: Option<Rc<dyn Fn(usize)>>,
+    on_row_press: Option<Rc<dyn Fn(RowPress)>>,
     common: Common,
 }
 
@@ -946,6 +966,7 @@ pub fn virtual_list(
         scroll: None,
         hover_background: None,
         on_row_click: None,
+        on_row_press: None,
         common: Common::default(),
     }
 }
@@ -980,6 +1001,29 @@ impl VirtualList {
     /// ```
     pub fn on_row_click(mut self, f: impl Fn(usize) + 'static) -> Self {
         self.on_row_click = Some(Rc::new(f));
+        self
+    }
+
+    /// Calls `f` when any pointer button is pressed on a row, with the button, the modifier
+    /// keys and where on the row it was. Use it for context menus and for rows with parts that
+    /// do different things; use [`on_row_click`](Self::on_row_click) for simply choosing a row.
+    ///
+    /// ```no_run
+    /// use rugkit_reactive::signal;
+    /// use rugkit_shell::PointerButton;
+    /// use rugkit_widgets::virtual_list;
+    ///
+    /// let menu_at = signal(None);
+    /// let list = virtual_list(500, 40.0, |_painter, _index, _rect| {}).on_row_press(move |press| {
+    ///     if press.button == PointerButton::Secondary {
+    ///         menu_at.set(Some(press.window_position));
+    ///     } else if press.position.x > press.row_size.width - 40.0 {
+    ///         println!("the heart of row {}", press.index);
+    ///     }
+    /// });
+    /// ```
+    pub fn on_row_press(mut self, f: impl Fn(RowPress) + 'static) -> Self {
+        self.on_row_press = Some(Rc::new(f));
         self
     }
 }
@@ -1062,15 +1106,18 @@ impl View for VirtualList {
         let click_scroll = scroll.clone();
         let wheel_scroll = scroll;
         let on_row_click = self.on_row_click;
+        let on_row_press = self.on_row_press;
         // The row a primary press landed on; a click needs the release on the same row.
         let pressed_row: Rc<std::cell::Cell<Option<usize>>> = Rc::new(std::cell::Cell::new(None));
-        let row_at = move |pos: Point, rect: Rect| -> Option<usize> {
+        let row_at = move |pos: Point, rect: Rect| -> Option<(usize, f64)> {
             let total = count_sig.get_untracked();
             let max_scroll = click_scroll.max.get().unwrap_or(0.0);
             let y_off = click_scroll.offset.get_untracked().clamp(0.0, max_scroll);
             let inside = pos.x >= rect.x0 && pos.x < rect.x1 && pos.y >= rect.y0 && pos.y < rect.y1;
-            let index = ((pos.y - rect.y0 + y_off) / item_h).floor();
-            (inside && index >= 0.0 && (index as usize) < total).then_some(index as usize)
+            let y = pos.y - rect.y0 + y_off;
+            let index = (y / item_h).floor();
+            (inside && index >= 0.0 && (index as usize) < total)
+                .then_some((index as usize, y - index * item_h))
         };
         cx.with_tree(|t| {
             let n = &mut t.nodes[id];
@@ -1083,28 +1130,43 @@ impl View for VirtualList {
                 focusable: true,
                 on_click: None,
                 on_drag: None,
-                on_pointer: Some(Rc::new(move |kind, pos, rect, _| match kind {
-                    PointerKind::Leave | PointerKind::Cancel => {
-                        pointer.set(None);
-                        pressed_row.set(None);
-                    }
-                    PointerKind::Down(PointerButton::Primary) => {
-                        pointer.set(Some(pos));
-                        pressed_row.set(row_at(pos, rect));
-                    }
-                    PointerKind::Up(PointerButton::Primary, inside) => {
-                        pointer.set(Some(pos));
-                        let down = pressed_row.take();
-                        if inside
-                            && let Some(f) = &on_row_click
-                            && let Some(row) = row_at(pos, rect)
-                            && down == Some(row)
-                        {
-                            f(row);
+                on_pointer: Some(Rc::new(
+                    move |kind, pos, rect, modifiers, window| match kind {
+                        PointerKind::Leave | PointerKind::Cancel => {
+                            pointer.set(None);
+                            pressed_row.set(None);
                         }
-                    }
-                    _ => pointer.set(Some(pos)),
-                })),
+                        PointerKind::Down(button) => {
+                            pointer.set(Some(pos));
+                            let row = row_at(pos, rect);
+                            if button == PointerButton::Primary {
+                                pressed_row.set(row.map(|(index, _)| index));
+                            }
+                            if let (Some((index, y)), Some(f)) = (row, &on_row_press) {
+                                f(RowPress {
+                                    index,
+                                    button,
+                                    modifiers,
+                                    position: Point::new(pos.x - rect.x0, y),
+                                    row_size: Size::new(rect.width(), item_h),
+                                    window_position: window,
+                                });
+                            }
+                        }
+                        PointerKind::Up(PointerButton::Primary, inside) => {
+                            pointer.set(Some(pos));
+                            let down = pressed_row.take();
+                            if inside
+                                && let Some(f) = &on_row_click
+                                && let Some((row, _)) = row_at(pos, rect)
+                                && down == Some(row)
+                            {
+                                f(row);
+                            }
+                        }
+                        _ => pointer.set(Some(pos)),
+                    },
+                )),
                 on_key: Some(Rc::new(move |key, _| match key {
                     Key::ArrowDown => {
                         key_scroll.scroll_by(item_h);

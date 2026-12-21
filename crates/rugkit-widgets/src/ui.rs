@@ -19,7 +19,7 @@ use crate::inspector::Inspector;
 use crate::motion::{Animated, Motion};
 use crate::text_input::{TextInputState, text_input_inner};
 use crate::theme::{set_appearance, theme};
-use crate::tree::{Content, NodeId, PointerKind, TreeHandle};
+use crate::tree::{Content, FocusRequest, NodeId, PointerKind, TreeHandle};
 use crate::view::{BuildCx, View};
 
 /// Clipboard storage used by [`Ui`]: system clipboard in real windows, or in-memory in tests.
@@ -269,7 +269,7 @@ impl Ui {
         })
     }
 
-    fn dispatch_pointer(&self, id: NodeId, kind: PointerKind, pos: Point) {
+    fn dispatch_pointer(&self, id: NodeId, kind: PointerKind, window: Point) {
         let mods = self.modifiers;
         let hit = self.tree.with(|t| {
             if !matches!(kind, PointerKind::Leave | PointerKind::Cancel)
@@ -279,11 +279,11 @@ impl Ui {
             }
             let n = t.nodes.get(id)?;
             let handler = n.interaction.as_ref()?.on_pointer.clone()?;
-            let (pos, rect) = t.pointer_geometry(id, pos)?;
+            let (pos, rect) = t.pointer_geometry(id, window)?;
             Some((handler, pos, rect))
         });
         if let Some((handler, pos, rect)) = hit {
-            batch(|| handler(kind, pos, rect, mods));
+            batch(|| handler(kind, pos, rect, mods, window));
         }
     }
 
@@ -383,6 +383,28 @@ impl Ui {
             self.set_focus(next);
         } else if self.focused.is_some_and(|id| !self.focusable(id)) {
             self.set_focus(active.and_then(|id| self.initial_modal_focus(id)));
+        }
+        self.apply_focus_request();
+    }
+
+    /// Carries out the change of focus code asked for, if the widget can take it now.
+    fn apply_focus_request(&mut self) {
+        let Some((id, request)) = self.tree.with(|t| t.focus_request.take()) else {
+            return;
+        };
+        if request == FocusRequest::Blur {
+            if self.focused == Some(id) {
+                self.set_focus(None);
+            }
+        } else if self.focusable(id) {
+            self.set_focus(Some(id));
+            if request == FocusRequest::Select {
+                self.tree.with(|t| {
+                    if let Content::TextInput(state) = &mut t.nodes[id].content {
+                        state.select_all();
+                    }
+                });
+            }
         }
     }
 
@@ -817,6 +839,11 @@ impl App for Ui {
                     } else if draggable {
                         self.commands.push(WindowCommand::DragWindow);
                     }
+                }
+                if *btn == PointerButton::Secondary
+                    && let Some(handler) = self.tree.with(|t| t.context_at(*p))
+                {
+                    batch(|| handler(*p));
                 }
                 if let Some(id) = target {
                     self.dispatch_pointer(id, PointerKind::Down(*btn), *p);

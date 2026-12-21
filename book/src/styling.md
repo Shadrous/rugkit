@@ -6,7 +6,7 @@ rugkit ships a bold, playful signature design language in both Light and Dark mo
 
 `Theme` is a typed Rust struct containing:
 
-- **Colours:** `background`, `surface`, `surface_raised`, `ink`, `ink_soft`, `accent`, `positive`, `negative`, `warning`, `border`
+- **Colours:** `background`, `surface`, `surface_raised`, `ink`, `ink_soft`, `accent`, `positive`, `negative`, `warning`, `border`, `shadow` (what elevated surfaces cast; dark in both modes)
 - **Scales:** `radii` (`sm`, `md`, `lg`, `pill`), `spacing` (`xs`..`xl`), `type_scale` (`caption`, `body`, `heading`, `title`)
 - **Springs:** `layout_spring`, `color_spring`
 
@@ -58,7 +58,7 @@ Both return the family names they found, and fail with `FontError` if the data i
 
 ## Per-Instance Modifiers
 
-Every widget shares builder modifiers: `.width(...)`, `.height(...)`, `.fill_width()`, `.grow(...)`, `.padding(...)`, `.background(...)`, `.radius(...)`, `.border(w, color)`, `.elevation(...)`, `.shadow_tint(...)`, `.scale(...)`, `.opacity(...)`, `.visible(...)`, `.a11y_label(...)`, `.draggable()`.
+Every widget shares builder modifiers: `.width(...)`, `.height(...)`, `.fill_width()`, `.fill_height()`, `.grow(...)`, `.padding(...)`, `.background(...)`, `.radius(...)`, `.border(w, color)`, `.elevation(...)`, `.shadow_tint(...)`, `.scale(...)`, `.opacity(...)`, `.visible(...)`, `.a11y_label(...)`, `.a11y_hidden()`, `.focus_handle(...)`, `.on_context_menu(...)`, `.draggable()`. A background, border, elevation, shadow tint or scale you set on a button or text field replaces its own hover, press and focus styling of that property; the rest keeps reacting.
 
 ## RTL Layout Mirroring
 

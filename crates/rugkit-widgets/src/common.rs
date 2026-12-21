@@ -4,9 +4,10 @@
 use rugkit_layout::{Insets, Length};
 use rugkit_render::Color;
 
+use crate::focus::FocusHandle;
 use crate::motion::Motion;
 use crate::prop::Prop;
-use crate::tree::{Node, NodeId};
+use crate::tree::{ContextHandler, Node, NodeId};
 use crate::view::BuildCx;
 
 #[derive(Default)]
@@ -14,6 +15,7 @@ pub(crate) struct Common {
     pub width: Option<Prop<f64>>,
     pub height: Option<Prop<f64>>,
     pub fill_width: bool,
+    pub fill_height: bool,
     pub grow: Option<f64>,
     pub padding: Option<Insets>,
     pub background: Option<Prop<Color>>,
@@ -29,6 +31,8 @@ pub(crate) struct Common {
     pub a11y_hidden: bool,
     pub draggable: bool,
     pub clip: bool,
+    pub focus_handle: Option<FocusHandle>,
+    pub on_context: Option<ContextHandler>,
 }
 
 /// The visual properties a caller set, which a widget's own hover, press and focus styling
@@ -76,11 +80,17 @@ impl Common {
         if self.clip {
             cx.with_tree(|t| t.nodes[id].clip = true);
         }
-        if self.fill_width || self.grow.is_some() || self.padding.is_some() {
+        if let Some(handler) = self.on_context {
+            cx.with_tree(|t| t.nodes[id].on_context = Some(handler));
+        }
+        if self.fill_width || self.fill_height || self.grow.is_some() || self.padding.is_some() {
             cx.with_tree(|t| {
                 t.update_style(id, |s| {
                     if self.fill_width {
                         s.width = Length::Fraction(1.0);
+                    }
+                    if self.fill_height {
+                        s.height = Length::Fraction(1.0);
                     }
                     if let Some(g) = self.grow {
                         s.grow = g;
@@ -144,6 +154,9 @@ impl Common {
                 Node::animate(n.laid_out, &mut n.visual.border_color, c);
             });
         }
+        if let Some(handle) = self.focus_handle {
+            handle.attach(cx, id);
+        }
     }
 }
 
@@ -172,6 +185,14 @@ macro_rules! common_modifiers {
             /// Fills the parent's width.
             pub fn fill_width(mut self) -> Self {
                 self.common.fill_width = true;
+                self
+            }
+
+            /// Fills the parent's height, including for widgets with a height of their own such
+            /// as canvases and lists. The parent needs a height that doesn't come from its
+            /// children: a fixed one, or one that fills or grows into its own parent.
+            pub fn fill_height(mut self) -> Self {
+                self.common.fill_height = true;
                 self
             }
 
@@ -269,6 +290,25 @@ macro_rules! common_modifiers {
             /// neighbour. Don't hide anything people can press or type into.
             pub fn a11y_hidden(mut self) -> Self {
                 self.common.a11y_hidden = true;
+                self
+            }
+
+            /// Lets `handle` move keyboard focus to this widget from code. Widgets that can't
+            /// take focus ignore it.
+            pub fn focus_handle(mut self, handle: &$crate::FocusHandle) -> Self {
+                self.common.focus_handle = Some(handle.clone());
+                self
+            }
+
+            /// Calls `f` with the pointer's position in the window when the secondary button is
+            /// pressed on this widget or anything in it that doesn't handle that itself. The
+            /// position is what [`context_menu`](crate::context_menu) and
+            /// [`popover_at`](crate::popover_at) take.
+            pub fn on_context_menu(
+                mut self,
+                f: impl Fn(rugkit_render::Point) + 'static,
+            ) -> Self {
+                self.common.on_context = Some(std::rc::Rc::new(f));
                 self
             }
 

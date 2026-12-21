@@ -1,12 +1,16 @@
 //! Tests of styling, accessibility and layout details, by what ends up on screen where that's
 //! what matters.
 
-use rugkit_reactive::signal;
-use rugkit_render::{Color, FontFamily, OffscreenRenderer, Point, Size};
-use rugkit_shell::{Appearance, ColorScheme, InputEvent, Role};
+use rugkit_reactive::{Signal, signal};
+use rugkit_render::{Color, FontFamily, OffscreenRenderer, Point, Rect, Size};
+use rugkit_shell::{Appearance, ColorScheme, InputEvent, Key, PointerButton, Role};
 
 use crate::tree::{Content, NodeId};
-use crate::{Harness, View, button, column, row, text, text_input};
+use crate::{
+    Align, FocusHandle, Harness, RowPress, View, button, canvas, column, context_item,
+    context_menu, context_separator, modal, popover_at, row, text, text_input, virtual_list,
+    zstack,
+};
 
 /// The pixels of a harness's window at one physical pixel per logical pixel.
 struct Pixels {
@@ -263,4 +267,367 @@ fn a_field_uses_the_family_it_is_given() {
         monospace > width(None) + 5.0,
         "narrow letters are wider in monospace"
     );
+}
+
+// ---- Filling the parent's height ---------------------------------------------------------
+
+#[test]
+fn canvases_and_lists_fill_their_parents_height() {
+    let mut h = Harness::with_size(Size::new(600.0, 400.0), || {
+        column((
+            text("Header").height(40.0),
+            row((
+                canvas(|_, _| {})
+                    .width(100.0)
+                    .fill_height()
+                    .a11y_label("canvas"),
+                virtual_list(9, 20.0, |_, _, _| {})
+                    .fill_height()
+                    .a11y_label("list"),
+                canvas(|_, _| {}).width(100.0).a11y_label("as before"),
+            ))
+            .fill_width()
+            .grow(1.0),
+        ))
+        .fill_width()
+        .fill_height()
+    });
+    h.settle();
+    let height = |h: &mut Harness, name: &str| h.by_label(name).unwrap().bounds.height();
+    assert_eq!(height(&mut h, "canvas"), 360.0);
+    assert_eq!(height(&mut h, "list"), 360.0);
+    assert_eq!(height(&mut h, "as before"), 200.0);
+}
+
+// ---- Focus from code ---------------------------------------------------------------------
+
+#[test]
+fn code_moves_focus_to_a_field_and_away() {
+    let (name, search) = (FocusHandle::new(), FocusHandle::new());
+    let (a, b) = (signal(String::new()), signal(String::from("old")));
+    let handles = (name.clone(), search.clone());
+    let mut h = Harness::new(move || {
+        column((
+            text_input(a).focus_handle(&handles.0),
+            text_input(b).focus_handle(&handles.1),
+        ))
+    });
+    assert!(h.focused().is_none());
+    name.focus();
+    assert!(h.wants_frame(), "the new focus ring needs drawing");
+    h.settle();
+    assert!(name.is_focused() && !search.is_focused());
+
+    // As a Find shortcut does: the old query is replaced by what's typed next.
+    search.focus_and_select();
+    h.type_text("new");
+    assert!(search.is_focused() && !name.is_focused());
+    assert_eq!(b.get(), "new");
+
+    search.blur();
+    h.settle();
+    assert!(h.focused().is_none() && !search.is_focused());
+    name.blur();
+    h.settle();
+    assert!(!h.wants_frame());
+}
+
+#[test]
+fn focus_asked_for_before_the_window_opens_is_there_when_it_does() {
+    let handle = FocusHandle::new();
+    handle.focus();
+    let value = signal(String::new());
+    let field = handle.clone();
+    let mut h = Harness::new(move || text_input(value).focus_handle(&field));
+    h.type_text("x");
+    assert_eq!(value.get(), "x");
+    assert!(handle.is_focused());
+}
+
+#[test]
+fn code_cannot_focus_what_the_user_cannot() {
+    let (behind, off) = (FocusHandle::new(), FocusHandle::new());
+    let open = signal(false);
+    let value = signal(String::new());
+    let handles = (behind.clone(), off.clone());
+    let mut h = Harness::new(move || {
+        zstack((
+            column((
+                text_input(value).focus_handle(&handles.0),
+                button("Off").disabled(true).focus_handle(&handles.1),
+            )),
+            modal(open, button("OK")),
+        ))
+    });
+    off.focus();
+    h.settle();
+    assert!(!off.is_focused());
+    open.set(true);
+    h.settle();
+    behind.focus();
+    h.settle();
+    assert!(!behind.is_focused(), "an open dialog keeps focus");
+    assert_eq!(h.focused().unwrap().label.as_deref(), Some("OK"));
+}
+
+#[test]
+fn a_handle_outlives_its_widget() {
+    let handle = FocusHandle::new();
+    let value = signal(String::new());
+    let field = handle.clone();
+    let mut h = Harness::new(move || text_input(value).focus_handle(&field));
+    handle.focus();
+    h.settle();
+    assert!(handle.is_focused());
+    drop(h);
+    assert!(!handle.is_focused());
+    handle.focus();
+}
+
+// ---- Rows --------------------------------------------------------------------------------
+
+fn press(h: &mut Harness, at: Point, button: PointerButton) {
+    h.send(InputEvent::PointerMove(at));
+    h.send(InputEvent::PointerDown(at, button));
+    h.send(InputEvent::PointerUp(at, button));
+}
+
+#[test]
+fn a_row_press_says_where_and_with_which_button() {
+    let presses: Signal<Vec<RowPress>> = signal(Vec::new());
+    let clicks = signal(Vec::new());
+    // The list sits 100 right and 50 down.
+    let mut h = Harness::with_size(Size::new(400.0, 300.0), move || {
+        column((virtual_list(30, 20.0, |_, _, _| {})
+            .on_row_press(move |p| presses.update(|v| v.push(p)))
+            .on_row_click(move |i| clicks.update(|v| v.push(i)))
+            .width(200.0)
+            .height(200.0),))
+        .align(Align::Start)
+        .padding((50.0, 100.0))
+        .width(400.0)
+        .height(300.0)
+    });
+    h.settle();
+    h.scroll(
+        Point::new(150.0, 100.0),
+        rugkit_render::Vec2::new(0.0, -30.0),
+    );
+    h.settle();
+    press(&mut h, Point::new(130.0, 65.0), PointerButton::Secondary);
+    press(&mut h, Point::new(290.0, 52.0), PointerButton::Primary);
+    let got = presses.get();
+    // 15 below the top of the list, scrolled by 30: 45 into the content.
+    assert_eq!((got[0].index, got[0].button), (2, PointerButton::Secondary));
+    assert_eq!(got[0].position, Point::new(30.0, 5.0));
+    assert_eq!(got[0].row_size, Size::new(200.0, 20.0));
+    assert_eq!(got[0].window_position, Point::new(130.0, 65.0));
+    assert_eq!((got[1].index, got[1].button), (1, PointerButton::Primary));
+    assert_eq!(got[1].position, Point::new(190.0, 12.0));
+    assert_eq!(
+        clicks.get(),
+        [1],
+        "only a primary press and release is a click"
+    );
+}
+
+// ---- Floating surfaces -------------------------------------------------------------------
+
+struct Menu {
+    h: Harness,
+    at: Signal<Option<Point>>,
+    chosen: Signal<Vec<&'static str>>,
+}
+
+/// A page with a button at its top left and a menu that opens where the page is right-clicked.
+fn menu() -> Menu {
+    let at = signal(None);
+    let chosen = signal(Vec::new());
+    let choose = move |what| move || chosen.update(|v| v.push(what));
+    let h = Harness::with_size(Size::new(400.0, 300.0), move || {
+        zstack((
+            column((button("Page").on_click(choose("page")),))
+                .align(Align::Start)
+                .width(400.0)
+                .height(300.0)
+                .on_context_menu(move |p| at.set(Some(p))),
+            context_menu(
+                at,
+                vec![
+                    context_item("Play").on_click(choose("play")),
+                    context_item("Queue")
+                        .disabled(true)
+                        .on_click(choose("queue")),
+                    context_separator(),
+                    context_item("Hidden").visible(false),
+                    context_item("Delete")
+                        .leading(text("bin"))
+                        .on_click(choose("delete")),
+                ],
+            )
+            .a11y_label("Song"),
+        ))
+    });
+    Menu { h, at, chosen }
+}
+
+fn open_bounds(h: &mut Harness, at: Signal<Option<Point>>, p: Point) -> Rect {
+    at.set(Some(p));
+    h.step(1.0 / 120.0);
+    let first = h.by_role(Role::Menu)[0].bounds;
+    h.settle();
+    let settled = h.by_role(Role::Menu)[0].bounds;
+    let moved = (first.center().x - settled.center().x).abs()
+        + (first.center().y - settled.center().y).abs();
+    assert!(
+        moved < 1e-6,
+        "it opens in place: {first:?}, then {settled:?}"
+    );
+    settled
+}
+
+#[test]
+fn a_menu_opens_at_the_pointer_and_stays_in_the_window() {
+    let Menu { mut h, at, .. } = menu();
+    assert!(h.by_role(Role::Menu).is_empty());
+    press(&mut h, Point::new(120.0, 80.0), PointerButton::Secondary);
+    h.settle();
+    let menu = h.by_role(Role::Menu).remove(0);
+    assert_eq!((menu.bounds.x0, menu.bounds.y0), (120.0, 80.0));
+    assert_eq!(menu.label.as_deref(), Some("Song"));
+    let size = menu.bounds.size();
+
+    let near_corner = open_bounds(&mut h, at, Point::new(390.0, 290.0));
+    assert_eq!((near_corner.x1, near_corner.y1), (390.0, 290.0));
+    assert_eq!(near_corner.size(), size);
+    let at_edge = open_bounds(&mut h, at, Point::new(400.0, 0.0));
+    assert_eq!((at_edge.x1, at_edge.y0), (392.0, 8.0));
+}
+
+#[test]
+fn choosing_an_item_closes_the_menu_and_runs_it() {
+    let Menu { mut h, at, chosen } = menu();
+    at.set(Some(Point::new(50.0, 50.0)));
+    h.settle();
+    let items: Vec<_> = h
+        .by_role(Role::MenuItem)
+        .into_iter()
+        .map(|n| n.label.unwrap())
+        .collect();
+    assert_eq!(items, ["Play", "Queue", "Delete"]);
+    h.click_label("Queue");
+    assert!(at.get().is_some(), "a disabled item does nothing");
+    h.click_label("Delete");
+    h.settle();
+    assert_eq!(at.get(), None);
+    assert_eq!(chosen.get(), ["delete"]);
+    assert!(h.by_role(Role::Menu).is_empty());
+}
+
+#[test]
+fn pressing_elsewhere_closes_the_menu_and_nothing_else() {
+    for button in [PointerButton::Primary, PointerButton::Secondary] {
+        let Menu { mut h, at, chosen } = menu();
+        let page = h.by_label("Page").unwrap().bounds.center();
+        at.set(Some(Point::new(200.0, 150.0)));
+        h.settle();
+        press(&mut h, page, button);
+        h.settle();
+        assert_eq!(at.get(), None);
+        assert!(chosen.get().is_empty(), "the press doesn't reach the page");
+        h.click_point(page);
+        assert_eq!(chosen.get(), ["page"]);
+    }
+}
+
+#[test]
+fn a_menu_works_from_the_keyboard_and_gives_focus_back() {
+    let Menu { mut h, at, chosen } = menu();
+    h.click_label("Page");
+    chosen.set(Vec::new());
+    let focused = |h: &mut Harness| h.focused().and_then(|n| n.label);
+    assert_eq!(focused(&mut h).as_deref(), Some("Page"));
+    at.set(Some(Point::new(50.0, 50.0)));
+    h.settle();
+    assert_eq!(focused(&mut h).as_deref(), Some("Play"));
+    for (key, expected) in [
+        (Key::ArrowDown, "Delete"),
+        (Key::ArrowDown, "Play"),
+        (Key::ArrowUp, "Delete"),
+        (Key::Home, "Play"),
+        (Key::End, "Delete"),
+    ] {
+        h.press_key(key.clone());
+        assert_eq!(focused(&mut h).as_deref(), Some(expected), "after {key:?}");
+    }
+    h.press_key(Key::Escape);
+    h.settle();
+    assert_eq!(at.get(), None);
+    assert_eq!(focused(&mut h).as_deref(), Some("Page"));
+
+    at.set(Some(Point::new(50.0, 50.0)));
+    h.settle();
+    h.press_key(Key::End);
+    h.press_key(Key::Enter);
+    assert_eq!(chosen.get(), ["delete"]);
+}
+
+#[test]
+fn the_pointer_moves_the_highlight() {
+    let Menu { mut h, at, .. } = menu();
+    at.set(Some(Point::new(50.0, 50.0)));
+    h.settle();
+    let delete = h.find(Role::MenuItem, "Delete").unwrap();
+    h.send(InputEvent::PointerMove(delete.bounds.center()));
+    h.settle();
+    assert_eq!(h.focused().unwrap().id, delete.id);
+}
+
+#[test]
+fn a_popover_at_a_point_holds_widgets() {
+    let at = signal(None);
+    let value = signal(String::new());
+    let mut h = Harness::with_size(Size::new(500.0, 400.0), move || {
+        zstack((
+            column(()).width(500.0).height(400.0),
+            popover_at(at, text_input(value)).width(260.0),
+        ))
+    });
+    assert!(h.by_role(Role::TextInput).is_empty());
+    at.set(Some(Point::new(100.0, 60.0)));
+    h.settle();
+    let card = h.by_role(Role::Dialog).remove(0).bounds;
+    assert_eq!((card.x0, card.y0, card.width()), (100.0, 60.0, 260.0));
+    h.type_text("hi");
+    assert_eq!(value.get(), "hi", "its first field has focus");
+    h.click_point(Point::new(card.x0 + 5.0, card.y0 + 5.0));
+    assert!(at.get().is_some(), "a click on the card keeps it open");
+    h.click_point(Point::new(20.0, 20.0));
+    assert_eq!(at.get(), None);
+}
+
+#[test]
+fn the_innermost_widget_handles_a_secondary_press() {
+    let got = signal(Vec::new());
+    let note = move |who: &'static str| move |p: Point| got.update(|v| v.push((who, p)));
+    let mut h = Harness::with_size(Size::new(200.0, 200.0), move || {
+        column((
+            canvas(|_, _| {})
+                .width(100.0)
+                .height(100.0)
+                .on_context_menu(note("canvas")),
+            button("Plain"),
+        ))
+        .align(Align::Start)
+        .width(200.0)
+        .height(200.0)
+        .on_context_menu(note("page"))
+    });
+    h.settle();
+    let points = [Point::new(50.0, 50.0), Point::new(40.0, 120.0)];
+    for p in points {
+        press(&mut h, p, PointerButton::Secondary);
+        press(&mut h, p, PointerButton::Primary);
+    }
+    assert_eq!(got.get(), [("canvas", points[0]), ("page", points[1])]);
 }
