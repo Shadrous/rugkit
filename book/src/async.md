@@ -46,6 +46,6 @@ match load_image(&thumb) {
 }
 ```
 
-- The first request decodes on the worker pool and scales the image down (never up) to the requested size, then wakes the window. Until then the request reports `Loading`.
+- The first request decodes on the worker pool and scales the image down (never up) to the requested size, then wakes the window. Until then the request reports `Loading`. `load_image` is reactive: whatever was told `Loading`, whether a painter, a binding or an effect, runs again once the image is ready or has failed.
 - Every request for the same file, size and fit returns the same pixels: one decoded copy in memory and one GPU upload, however many rows show it.
-- The cache keeps at most 64 MB of decoded pixels by default and evicts the least recently used images beyond that. Change the limit with `set_image_cache_limit`, empty it with `clear_image_cache`, and check it with `image_cache_stats`.
+- The cache keeps at most 64 MB of decoded pixels by default and evicts the least recently used images beyond that. Images drawn in the latest frame stay even beyond the limit. Change the limit with `set_image_cache_limit`, empty it with `clear_image_cache`, and check it with `image_cache_stats`.

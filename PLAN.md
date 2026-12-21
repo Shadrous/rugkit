@@ -280,6 +280,7 @@ Order: vertical slice first. Prove that the "slick" feel works on a few widgets 
   - *Accessibility:* a button is named by its label, not by its leading icon's text, and `.a11y_hidden()` leaves decoration out.
   - *Input:* `virtual_list` reports presses of any button with the position in the row and window (`on_row_press`). `.on_context_menu()` on any widget, with `context_menu` and `popover_at` floating at a point. `FocusHandle` moves focus from code.
   - *Closing:* `App::closing` and `Ui::on_closing` run once when a window closes, also when the Dock quits the app.
+  - *Painting:* signals read by painters that aren't widgets (list rows, table cells) are tracked, so a change redraws an idle window. The same goes for images: one that finished decoding never appeared in an idle window, because the wake didn't ask for a frame. Now that a finished image does, images on screen no longer count against the cache limit; otherwise more of them than fit would evict and reload each other forever.
   - *For other apps:* `Theme` has a new public field, `shadow`, and `Role` has `Menu` and `MenuItem`, so code that builds a `Theme` field by field or matches every `Role` must be updated.
 
 ## Open questions

@@ -954,6 +954,8 @@ impl std::fmt::Debug for VirtualList {
 /// Creates a virtualised list of `count` fixed-height rows (`item_height` logical pixels).
 ///
 /// Only rows intersecting the visible viewport are passed to `render_row(painter, index, rect)`.
+/// Any [`Signal`] or [`rugkit_reactive::Memo`] it reads is tracked: when one changes, the visible
+/// rows are drawn again. Don't write signals from it.
 pub fn virtual_list(
     count: impl IntoProp<usize>,
     item_height: f64,

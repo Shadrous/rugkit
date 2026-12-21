@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rugkit_layout::{Align, Justify, LayoutStyle, Length};
-use rugkit_reactive::{Owner, Signal, batch};
+use rugkit_reactive::{Owner, Signal, Tracker, batch};
 use rugkit_render::{Color, Painter, Point, Rect, Size, TextSystem};
 use rugkit_shell::{
     A11yAction, A11yTree, App, FrameInfo, ImeEvent, ImeState, InputEvent, Key, Modifiers,
@@ -65,6 +65,10 @@ pub struct Ui {
     state_owner: Owner,
     /// View-scoped owner disposed and recreated when a hot-reload patch arrives.
     view_owner: Owner,
+    /// Asks for a frame when a signal read while painting the last one changes. Bindings cover
+    /// what widgets are made of; this covers what painters read: list rows, table cells and
+    /// images still loading.
+    painted: Tracker,
     /// Optional reloadable view builder (for `cargo rugkit dev` hot-reload).
     rebuilder: Option<RebuildFn>,
     /// Set to `true` by the `subsecond` patch handler when a hot-patch lands.
@@ -106,10 +110,12 @@ impl Ui {
         let view_owner = state_owner.run(Owner::new);
         let root = view_owner.run(|| build_rooted(&tree, |cx| view().build(cx)));
         tree.with(|t| t.root = Some(root));
+        let painted = state_owner.run(|| paint_tracker(&tree));
         Self {
             tree,
             state_owner,
             view_owner,
+            painted,
             rebuilder: None,
             reload_pending: Arc::new(AtomicBool::new(false)),
             hovered: None,
@@ -158,6 +164,7 @@ impl Ui {
         let view_owner = state_owner.run(Owner::new);
         let root = view_owner.run(|| build_rooted(&tree, |cx| rebuilder(cx)));
         tree.with(|t| t.root = Some(root));
+        let painted = state_owner.run(|| paint_tracker(&tree));
 
         let reload_pending = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "hot-reload")]
@@ -172,6 +179,7 @@ impl Ui {
             tree,
             state_owner,
             view_owner,
+            painted,
             rebuilder: Some(rebuilder),
             reload_pending,
             hovered: None,
@@ -776,6 +784,11 @@ impl Ui {
     }
 }
 
+fn paint_tracker(tree: &TreeHandle) -> Tracker {
+    let tree = tree.clone();
+    Tracker::new(move || tree.with(|t| t.mark_needs_frame()))
+}
+
 fn build_rooted(tree: &TreeHandle, build_content: impl FnOnce(&mut BuildCx) -> NodeId) -> NodeId {
     let mut cx = BuildCx::new(tree.clone());
     let content = build_content(&mut cx);
@@ -997,7 +1010,11 @@ impl App for Ui {
                 t.compute_layout(frame.size, painter);
             }
             self.animating = t.step(dt, frame.reduce_motion) || bg_moving;
-            t.paint(painter, focused);
+            let paint = || self.painted.track(|| t.paint(painter, focused));
+            #[cfg(feature = "images")]
+            crate::images::drawing_frame(paint);
+            #[cfg(not(feature = "images"))]
+            paint();
             if let Some(pos) = pointer_pos
                 && let Some((tip, anchor)) = t.tooltip_at(pos)
             {

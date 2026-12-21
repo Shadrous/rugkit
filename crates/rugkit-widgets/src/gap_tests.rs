@@ -643,3 +643,187 @@ fn the_innermost_widget_handles_a_secondary_press() {
     }
     assert_eq!(got.get(), [("canvas", points[0]), ("page", points[1])]);
 }
+
+// ---- What painters read ------------------------------------------------------------------
+
+#[test]
+fn a_signal_read_by_a_row_redraws_the_list() {
+    let playing = signal(3usize);
+    let hidden = signal(0);
+    let drawn = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = drawn.clone();
+    let mut h = Harness::with_size(Size::new(300.0, 200.0), move || {
+        virtual_list(1000, 20.0, move |_, i, _| {
+            if i == 900 {
+                hidden.get();
+            }
+            if playing.get() == i {
+                log.borrow_mut().push(i);
+            }
+        })
+        .width(300.0)
+        .height(200.0)
+    });
+    h.settle();
+    assert!(!h.woken());
+    drawn.borrow_mut().clear();
+    playing.set(5);
+    assert!(h.woken(), "an idle window draws the change");
+    h.settle();
+    assert_eq!(drawn.borrow().last(), Some(&5));
+    hidden.set(1);
+    assert!(!h.woken(), "rows out of view aren't read");
+}
+
+#[test]
+fn a_signal_read_by_a_table_cell_redraws_the_table() {
+    let unit = signal("EUR");
+    let rows = signal(vec![1, 2, 3]);
+    let mut h = Harness::new(move || {
+        let price = crate::Column::custom("price", "Price", 80.0, move |_, _: &i32, _, _| {
+            unit.get();
+        });
+        crate::table(rows, vec![price]).width(300.0).height(200.0)
+    });
+    h.settle();
+    assert!(!h.woken());
+    unit.set("USD");
+    assert!(h.woken());
+}
+
+#[cfg(feature = "images")]
+mod images {
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use rugkit_render::ImageFit;
+
+    use super::*;
+    use crate::images::{
+        DEFAULT_CACHE_LIMIT, ImageRequest, ImageState, clear_image_cache, image_cache_stats,
+        load_image, set_image_cache_limit,
+    };
+
+    /// PNG files of 40 by 40 pixels, removed when dropped.
+    struct Files(PathBuf, Vec<PathBuf>);
+
+    impl Files {
+        fn new(name: &str, count: u8) -> Self {
+            let dir = std::env::temp_dir().join(format!("rugkit-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let paths = (0..count)
+                .map(|i| {
+                    let path = dir.join(format!("{i}.png"));
+                    image::RgbaImage::from_pixel(40, 40, image::Rgba([200, 20 * i, 40, 255]))
+                        .save(&path)
+                        .unwrap();
+                    path
+                })
+                .collect();
+            Self(dir, paths)
+        }
+    }
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Waits, idle, until a wake asks for a frame. Never draws one itself.
+    fn idle_until_woken(h: &mut Harness) {
+        let start = Instant::now();
+        while !h.woken() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the window was never asked to draw"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn an_idle_window_shows_an_image_once_it_has_decoded() {
+        let files = Files::new("idle-image", 1);
+        let path = files.1[0].clone();
+        let shown = Rc::new(std::cell::Cell::new(false));
+        let seen = shown.clone();
+        clear_image_cache();
+        let mut h = Harness::new(move || {
+            let request = ImageRequest::file(&path);
+            row((
+                crate::image(ImageRequest::file(&path).size(20, 20)),
+                virtual_list(1, 40.0, move |_, _, _| {
+                    seen.set(load_image(&request).ready().is_some());
+                }),
+            ))
+        });
+        assert!(!shown.get());
+        while image_cache_stats().images < 2 {
+            idle_until_woken(&mut h);
+            h.settle();
+        }
+        assert!(
+            shown.get(),
+            "drawn without anything else asking for a frame"
+        );
+        assert!(!h.woken(), "and idle again");
+    }
+
+    #[test]
+    fn a_failed_image_is_reported_too() {
+        clear_image_cache();
+        let failed = Rc::new(std::cell::Cell::new(false));
+        let seen = failed.clone();
+        let mut h = Harness::new(move || {
+            let request = ImageRequest::file("/nonexistent/rugkit.png");
+            canvas(move |_, _| {
+                seen.set(matches!(load_image(&request), ImageState::Failed(_)));
+            })
+        });
+        idle_until_woken(&mut h);
+        h.settle();
+        assert!(failed.get());
+        assert!(!h.woken());
+    }
+
+    #[test]
+    fn images_on_screen_beyond_the_limit_load_once() {
+        let files = Files::new("over-limit", 4);
+        let requests: Vec<_> = files.1.iter().map(ImageRequest::file).collect();
+        clear_image_cache();
+        // Room for one and a half.
+        set_image_cache_limit(40 * 40 * 6);
+        let before = image_cache_stats().decodes;
+        let page = signal(0..3usize);
+        let all = requests.clone();
+        let mut h = Harness::new(move || {
+            canvas(move |p, rect| {
+                for request in &all[page.get()] {
+                    if let ImageState::Ready(image) = load_image(request) {
+                        p.draw_image_fit(rect, 0.0, &image, ImageFit::Cover);
+                    }
+                }
+            })
+        });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(300) {
+            if h.woken() {
+                h.settle();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(image_cache_stats().images, 3);
+        assert_eq!(image_cache_stats().decodes - before, 3);
+
+        // Once they've left the screen the limit applies to them again.
+        page.set(3..4);
+        h.settle();
+        idle_until_woken(&mut h);
+        h.settle();
+        assert_eq!(image_cache_stats().images, 1);
+        set_image_cache_limit(DEFAULT_CACHE_LIMIT);
+        clear_image_cache();
+    }
+}

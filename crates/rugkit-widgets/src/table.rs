@@ -119,6 +119,7 @@ impl<T: 'static> Column<T> {
     }
 
     /// Creates a column with a custom cell renderer `draw(painter, row, cell_rect, is_selected)`.
+    /// Signals it reads are tracked: when one changes, the visible cells are drawn again.
     pub fn custom(
         id: impl Into<String>,
         title: impl Into<String>,

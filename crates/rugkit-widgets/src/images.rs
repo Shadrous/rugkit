@@ -9,7 +9,8 @@
 //!
 //! The cache holds at most [`set_image_cache_limit`] bytes of decoded pixels (64 MB by
 //! default) and evicts the least recently used images beyond that. Evicting only drops the
-//! cache's reference; an image still on screen is simply reloaded when it's next requested.
+//! cache's reference. Images drawn in the latest frame stay even beyond the limit: evicting
+//! them would only have the next frame load them again.
 //!
 //! ```no_run
 //! use rugkit_render::ImageFit;
@@ -34,6 +35,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rugkit_reactive::{Owner, Signal, signal};
 use rugkit_render::{ImageData, ImageFit};
 
 use crate::async_rt;
@@ -125,10 +127,11 @@ pub struct ImageCacheStats {
 /// Default limit of decoded pixels held by the cache.
 pub const DEFAULT_CACHE_LIMIT: usize = 64 << 20;
 
-enum Entry {
-    Loading,
-    Ready { image: ImageData, last_used: u64 },
-    Failed(Arc<str>),
+struct Entry {
+    state: ImageState,
+    last_used: u64,
+    /// The latest frame that drew it (0: none).
+    frame: u64,
 }
 
 struct Cache {
@@ -136,6 +139,9 @@ struct Cache {
     limit: usize,
     bytes: usize,
     clock: u64,
+    /// The latest frame, counted over all windows.
+    frame: u64,
+    drawing: bool,
     stats: ImageCacheStats,
 }
 
@@ -146,6 +152,8 @@ impl Cache {
             limit: DEFAULT_CACHE_LIMIT,
             bytes: 0,
             clock: 0,
+            frame: 0,
+            drawing: false,
             stats: ImageCacheStats::default(),
         }
     }
@@ -155,14 +163,18 @@ impl Cache {
             let oldest = self
                 .entries
                 .iter()
-                .filter_map(|(k, e)| match e {
-                    Entry::Ready { last_used, .. } => Some((*last_used, k)),
-                    _ => None,
+                .filter(|(_, e)| {
+                    e.state.ready().is_some() && (e.frame == 0 || e.frame != self.frame)
                 })
-                .min_by_key(|(t, _)| *t)
-                .map(|(_, k)| k.clone());
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
             let Some(key) = oldest else { break };
-            if let Some(Entry::Ready { image, .. }) = self.entries.remove(&key) {
+            if let Some(image) = self
+                .entries
+                .remove(&key)
+                .as_ref()
+                .and_then(|e| e.state.ready())
+            {
                 self.bytes -= image.pixels().len();
             }
         }
@@ -171,29 +183,55 @@ impl Cache {
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::new());
+    /// Written when a load finishes. Whoever was told an image is still loading has read it.
+    static FINISHED: Signal<()> = Owner::root().run(|| signal(()));
+}
+
+/// Runs `paint`, noting which images it asks for as the ones on screen.
+pub(crate) fn drawing_frame<R>(paint: impl FnOnce() -> R) -> R {
+    let set = |drawing| {
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.drawing = drawing;
+            cache.frame += u64::from(drawing);
+        });
+    };
+    set(true);
+    let out = paint();
+    set(false);
+    out
 }
 
 /// Returns the image for `request`, starting a background decode the first time it's asked
 /// for. Never blocks. Call it from the UI thread, for example every frame while drawing.
+///
+/// Reactive: a painter, binding or effect that's told [`ImageState::Loading`] runs again when
+/// the image is ready or has failed.
 pub fn load_image(request: &ImageRequest) -> ImageState {
-    CACHE.with(|cache| {
+    let (state, start) = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.clock += 1;
         let now = cache.clock;
-        match cache.entries.get_mut(request) {
-            Some(Entry::Ready { image, last_used }) => {
-                *last_used = now;
-                let image = image.clone();
-                cache.stats.hits += 1;
-                return ImageState::Ready(image);
-            }
-            Some(Entry::Loading) => return ImageState::Loading,
-            Some(Entry::Failed(err)) => return ImageState::Failed(err.clone()),
-            None => {}
+        let frame = if cache.drawing { cache.frame } else { 0 };
+        if let Some(entry) = cache.entries.get_mut(request) {
+            entry.last_used = now;
+            entry.frame = entry.frame.max(frame);
+            let state = entry.state.clone();
+            cache.stats.hits += u64::from(state.ready().is_some());
+            return (state, false);
         }
-        cache.entries.insert(request.clone(), Entry::Loading);
+        cache.entries.insert(
+            request.clone(),
+            Entry {
+                state: ImageState::Loading,
+                last_used: now,
+                frame,
+            },
+        );
         cache.stats.decodes += 1;
-        drop(cache);
+        (ImageState::Loading, true)
+    });
+    if start {
         let request = request.clone();
         async_rt::run_then_deliver(
             {
@@ -202,32 +240,34 @@ pub fn load_image(request: &ImageRequest) -> ImageState {
             },
             move |result| finish(request, result),
         );
-        ImageState::Loading
-    })
+    }
+    if state == ImageState::Loading {
+        FINISHED.with(|finished| finished.get());
+    }
+    state
 }
 
 /// Returns the image for `request` if it's already decoded, without starting a load.
 pub fn cached_image(request: &ImageRequest) -> Option<ImageData> {
-    CACHE.with(|cache| match cache.borrow().entries.get(request) {
-        Some(Entry::Ready { image, .. }) => Some(image.clone()),
-        _ => None,
-    })
+    CACHE.with(|cache| cache.borrow().entries.get(request)?.state.ready().cloned())
 }
 
 fn finish(request: ImageRequest, result: Result<ImageData, String>) {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
+        let cache = &mut *cache;
         // The cache may have been cleared while this was decoding.
-        if !matches!(cache.entries.get(&request), Some(Entry::Loading)) {
+        let Some(entry) = cache
+            .entries
+            .get_mut(&request)
+            .filter(|e| e.state == ImageState::Loading)
+        else {
             return;
-        }
+        };
         match result {
             Ok(image) => {
                 cache.bytes += image.pixels().len();
-                let last_used = cache.clock;
-                cache
-                    .entries
-                    .insert(request, Entry::Ready { image, last_used });
+                entry.state = ImageState::Ready(image);
                 cache.evict();
             }
             Err(err) => {
@@ -235,14 +275,17 @@ fn finish(request: ImageRequest, result: Result<ImageData, String>) {
                     "rugkit: couldn't load image {}: {err}",
                     request.path.display()
                 );
-                cache.entries.insert(request, Entry::Failed(err.into()));
+                entry.state = ImageState::Failed(err.into());
             }
         }
     });
+    // Also after a clear: whoever is still waiting then asks again.
+    FINISHED.with(|finished| finished.set(()));
 }
 
 /// Sets how many bytes of decoded pixels the cache may hold (default
-/// [`DEFAULT_CACHE_LIMIT`]), evicting least recently used images beyond it.
+/// [`DEFAULT_CACHE_LIMIT`]), evicting least recently used images beyond it. Images drawn in
+/// the latest frame stay.
 pub fn set_image_cache_limit(bytes: usize) {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -268,7 +311,7 @@ pub fn image_cache_stats() -> ImageCacheStats {
             images: cache
                 .entries
                 .values()
-                .filter(|e| matches!(e, Entry::Ready { .. }))
+                .filter(|e| e.state.ready().is_some())
                 .count(),
             bytes: cache.bytes,
             ..cache.stats

@@ -167,6 +167,8 @@ virtual_list(songs.len(), 72.0, draw_row).on_row_press(move |press| {
 
 The list also scrolls with the wheel, trackpad and arrow keys. To show thumbnails in rows, call `rugkit::images::load_image` from the row painter; it returns at once, and the window redraws when the image is ready.
 
+Signals and memos read while a row is painted are tracked, as in a [`canvas`](#reactive-canvas): when one changes, the window draws the visible rows again. Table cells work the same way. Painters only read signals. Writing one from a painter panics if anything on screen depends on it.
+
 ## Virtualised `Table`
 
 `table(rows, columns)` handles 100k+ fixed-height rows smoothly with sticky headers, cached column sorting, interactive column resizing, single and multi-row selection (`⌘`-click, `Shift`-click, arrow keys), and custom cell renderers:
