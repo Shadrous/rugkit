@@ -13,6 +13,7 @@
 pub mod a11y;
 mod appearance;
 pub mod clipboard;
+mod frame;
 mod input;
 pub mod menu;
 
@@ -22,7 +23,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rugkit_render::backend::vello::{self, wgpu};
+use frame::{FrameRenderer, FrameTarget};
+use rugkit_render::backend::vello::wgpu;
 use rugkit_render::{Canvas, Color, Painter, Point, Rect, Size, Vec2};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
@@ -334,17 +336,6 @@ struct GpuSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     dev_id: usize,
-    /// vello's storage-texture target, blitted to the swapchain each frame. One target is
-    /// enough: wgpu orders the next frame's writes after this frame's blit, and when a frame
-    /// overflows vello's scratch buffers the GPU skips writing it, so the target still holds
-    /// the previous complete frame.
-    ///
-    /// Released while the window is idle (the presented drawable keeps showing the frame)
-    /// and recreated, at the surface size, by the next frame.
-    target: Option<(wgpu::Texture, wgpu::TextureView)>,
-    /// The target holds no complete frame yet, so the next render must be checked.
-    needs_checked_render: bool,
-    blitter: wgpu::util::TextureBlitter,
 }
 
 /// Frames the system may queue for a window that draws continuously. On Metal the window
@@ -387,19 +378,6 @@ impl GpuSurface {
     /// Whether the system may hold the extra drawable of continuous drawing.
     fn may_hold_extra_drawable(&self) -> bool {
         self.config.desired_maximum_frame_latency != RESTING_FRAME_LATENCY
-    }
-
-    /// The vello target at the surface size, created if it was released.
-    fn target(&mut self, device: &wgpu::Device) -> &wgpu::TextureView {
-        let (width, height) = (self.config.width, self.config.height);
-        if self.target.is_none() {
-            // A new target holds no frame to fall back on if the render overflows.
-            self.needs_checked_render = true;
-        }
-        &self
-            .target
-            .get_or_insert_with(|| create_vello_target(device, width, height))
-            .1
     }
 }
 
@@ -450,7 +428,8 @@ impl GpuContext {
                 let wanted = wgpu::Features::CLEAR_TEXTURE
                     | wgpu::Features::PIPELINE_CACHE
                     | wgpu::Features::TIMESTAMP_QUERY
-                    | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+                    | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+                    | wgpu::Features::BGRA8UNORM_STORAGE;
                 let (device, queue) =
                     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                         label: Some("rugkit"),
@@ -479,8 +458,9 @@ impl GpuContext {
                 )
             })
             .ok_or_else(|| Error("unsupported surface format".into()))?;
+        let usage = FrameRenderer::surface_usage(&dev.device, format, caps.usages);
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             format,
             width: width.max(1),
             height: height.max(1),
@@ -491,14 +471,10 @@ impl GpuContext {
             view_formats: vec![],
         };
         surface.configure(&dev.device, &config);
-        let blitter = wgpu::util::TextureBlitter::new(&dev.device, format);
         Ok(GpuSurface {
             surface,
             config,
             dev_id,
-            target: None,
-            needs_checked_render: true,
-            blitter,
         })
     }
 
@@ -507,13 +483,6 @@ impl GpuContext {
         surface.config.width = width.max(1);
         surface.config.height = height.max(1);
         surface.surface.configure(&dev.device, &surface.config);
-        if surface
-            .target
-            .as_ref()
-            .is_some_and(|(t, _)| (t.width(), t.height()) != (width.max(1), height.max(1)))
-        {
-            surface.target = None;
-        }
     }
 
     fn configure_surface(&self, surface: &GpuSurface) {
@@ -675,14 +644,14 @@ struct WindowState {
     window: Arc<Window>,
     surface: GpuSurface,
     gpu_timer: Option<GpuTimer>,
-    renderer: vello::Renderer,
+    frames: FrameRenderer,
     a11y: accesskit_winit::Adapter,
     clock: Clock,
     cursor: Option<Point>,
     modifiers: Modifiers,
     last_ime: ImeState,
-    /// When the window last went idle, until its scratch GPU memory is released.
-    idle_since: Option<Instant>,
+    /// When to release the GPU memory the window holds for more frames, if none come first.
+    release_at: Option<Instant>,
     /// When the window last presented a frame.
     last_frame: Option<Instant>,
     /// The current burst of frames began after the window sat idle for at least
@@ -696,61 +665,29 @@ struct WindowState {
 }
 
 /// How long a window stays idle before the GPU memory it only needs while drawing (the
-/// renderer's scratch buffers and the vello target) is released.
+/// renderer's scratch buffers and the vello target) is released. Where lone frames skip the
+/// target, it goes after [`SPARSE_FRAME_GAP`] already, when no frame can use it any more.
 ///
 /// Long enough that bursts of frames (typing, hover) reuse it, short enough that an idle app
 /// holds only what it shows.
 const RELEASE_SCRATCH_AFTER: Duration = Duration::from_secs(1);
 
+/// The same after a lone frame, which keeps only scratch buffers fitted to it (a few MB for a
+/// typical window). Allocating them takes more CPU time than drawing with them, so this is
+/// long enough for a window that updates about once a second to keep them throughout.
+const RELEASE_FITTED_SCRATCH_AFTER: Duration = Duration::from_secs(3);
+
 /// How long a window sits idle before its next frame counts as sparse: one that comes on
-/// its own, like a clock ticking once a second. Scratch GPU memory is released as soon as a
-/// sparse burst ends, since the next frame is unlikely to come soon enough to reuse it.
+/// its own, like a clock ticking once a second. Such a frame is drawn straight into the
+/// surface, and once a sparse burst ends the window keeps only what the next lone frame can
+/// use: no target, and scratch buffers that fit.
 const SPARSE_FRAME_GAP: Duration = Duration::from_millis(500);
 
 /// How long to wait before trying again when the system had no drawable ready for a frame.
 /// Retrying at once would spin the event loop at full CPU for as long as that lasts.
 const FRAME_RETRY_AFTER: Duration = Duration::from_millis(100);
 
-fn create_vello_target(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("rugkit vello target"),
-        size: wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (texture, view)
-}
-
 impl WindowState {
-    /// Releases the GPU memory the window only needs while drawing: the renderer's scratch
-    /// buffers and the vello target. The next frame recreates them.
-    fn release_gpu_memory(&mut self, device: &wgpu::Device) {
-        self.renderer.release_scratch(device);
-        if let Some((texture, _)) = self.surface.target.take() {
-            texture.destroy();
-        }
-        // Let wgpu free what was destroyed now rather than at the next frame: wait for the
-        // last frame's copy out of the target (the renderer has settled, so this is short).
-        let _ = device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_millis(100)),
-        });
-        self.idle_since = None;
-    }
-
     fn sync_ime(&mut self) {
         let state = self.app.ime_state().unwrap_or_default();
         if state.enabled != self.last_ime.enabled {
@@ -860,14 +797,8 @@ impl Shell {
             .measure_gpu
             .then(|| GpuTimer::new(&dev.device, &dev.queue))
             .flatten();
-        let renderer = vello::Renderer::new(
-            &dev.device,
-            vello::RendererOptions {
-                antialiasing_support: vello::AaSupport::area_only(),
-                ..Default::default()
-            },
-        )
-        .map_err(|e| Error(format!("renderer: {e}")))?;
+        let frames = FrameRenderer::new(&dev.device, surface.config.format, surface.config.usage)
+            .map_err(|e| Error(format!("renderer: {e}")))?;
         let canvas = Canvas::new();
 
         window.request_redraw();
@@ -880,13 +811,13 @@ impl Shell {
                 window,
                 surface,
                 gpu_timer,
-                renderer,
+                frames,
                 a11y,
                 clock: Clock::default(),
                 cursor: None,
                 modifiers: Modifiers::default(),
                 last_ime: ImeState::default(),
-                idle_since: None,
+                release_at: None,
                 last_frame: None,
                 sparse_burst: false,
                 occluded: false,
@@ -982,12 +913,15 @@ impl Shell {
 
         // Frames that follow each other closely may queue up; one that comes on its own needs
         // no extra drawable.
-        if let Some(last) = win.last_frame {
+        let lone = win
+            .last_frame
+            .is_none_or(|last| now - last >= SPARSE_FRAME_GAP);
+        if win.last_frame.is_some() {
             let device = &self.gpu.devices[win.surface.dev_id].device;
-            if now - last < SPARSE_FRAME_GAP {
-                win.surface.allow_extra_drawable(device);
-            } else {
+            if lone {
                 win.surface.release_extra_drawable(device);
+            } else {
+                win.surface.allow_extra_drawable(device);
             }
         }
 
@@ -1047,64 +981,31 @@ impl Shell {
             None
         };
 
-        let bg = win.canvas.clear_color().unwrap_or(win.options.background);
-        let params = vello::RenderParams {
-            base_color: vello::peniko::Color::new([bg.r, bg.g, bg.b, bg.a]),
-            width: win.surface.config.width,
-            height: win.surface.config.height,
-            antialiasing_method: vello::AaConfig::Area,
+        let drawn = win.frames.draw(
+            &win.canvas,
+            win.options.background,
+            &FrameTarget {
+                device: &handle.device,
+                queue: &handle.queue,
+                surface: &surface_texture.texture,
+                lone,
+                timer: win.gpu_timer.as_ref().zip(timer_slot),
+            },
+        );
+        let last_submission = match drawn {
+            Ok(submission) => submission,
+            Err(e) => {
+                log::error!("rugkit: render failed: {e}");
+                return;
+            }
         };
-        let target_view = &win.surface.target(&handle.device).clone();
-        // A checked render waits for the GPU and retries until the frame fits vello's
-        // scratch buffers. Needed when the target has no complete frame to fall back on, or
-        // when an earlier frame overflowed (and was dropped); otherwise overflow feedback
-        // arrives without blocking.
-        let checked = win.surface.needs_checked_render || win.renderer.take_overflow();
-        let rendered = if checked {
-            win.renderer.render_to_texture_checked(
-                &handle.device,
-                &handle.queue,
-                win.canvas.vello_scene(),
-                target_view,
-                &params,
-            )
-        } else {
-            win.renderer.render_to_texture(
-                &handle.device,
-                &handle.queue,
-                win.canvas.vello_scene(),
-                target_view,
-                &params,
-            )
-        };
-        if let Err(e) = rendered {
-            log::error!("rugkit: render failed: {e}");
-            return;
-        }
-        win.surface.needs_checked_render = false;
-
-        let target = surface_texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = handle
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rugkit blit"),
-            });
-        win.surface
-            .blitter
-            .copy(&handle.device, &mut encoder, target_view, &target);
-        if let (Some(timer), Some(slot)) = (&win.gpu_timer, timer_slot) {
-            timer.end_in_encoder(slot, &mut encoder);
-        }
-        let blit_sub = handle.queue.submit([encoder.finish()]);
         if let (Some(timer), Some(slot)) = (&mut win.gpu_timer, timer_slot) {
             timer.finish_submit(slot);
         }
         let cpu = frame_start.elapsed();
         let fallback_gpu = if win.options.measure_gpu && win.gpu_timer.is_none() {
             let _ = handle.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(blit_sub),
+                submission_index: last_submission,
                 timeout: Some(Duration::from_secs(1)),
             });
             Some(frame_start.elapsed())
@@ -1122,24 +1023,27 @@ impl Shell {
         win.clock.record(cpu, fallback_gpu);
         if win.app.wants_frame() {
             win.window.request_redraw();
-            win.idle_since = None;
+            win.release_at = None;
         } else {
             win.clock.idle = true;
             // Don't leave a dropped frame on screen: wait for the GPU's verdict on the last
             // frames now, while the window still has work, rather than after it went idle.
-            win.renderer.settle(&handle.device);
-            if win.renderer.take_overflow() {
-                win.surface.needs_checked_render = true;
+            if win.frames.settle(&handle.device) {
                 win.window.request_redraw();
-                win.idle_since = None;
+                win.release_at = None;
             } else if win.sparse_burst {
-                win.release_gpu_memory(&handle.device);
+                win.frames.keep_for_lone_frames(&handle.device);
                 // The extra drawable goes once the frame has been on screen for a while.
-                if win.surface.may_hold_extra_drawable() {
-                    win.idle_since = Some(Instant::now());
-                }
+                let wait = if win.surface.may_hold_extra_drawable() {
+                    RELEASE_SCRATCH_AFTER
+                } else {
+                    RELEASE_FITTED_SCRATCH_AFTER
+                };
+                win.release_at = Some(Instant::now() + wait);
+            } else if win.frames.holds_burst_target() {
+                win.release_at = Some(Instant::now() + SPARSE_FRAME_GAP);
             } else {
-                win.idle_since = Some(Instant::now());
+                win.release_at = Some(Instant::now() + RELEASE_SCRATCH_AFTER);
             }
         }
         win.sync_ime();
@@ -1190,14 +1094,23 @@ impl ApplicationHandler<UserEvent> for Shell {
                     next = Some(next.map_or(retry, |n| n.min(retry)));
                 }
             }
-            let Some(since) = win.idle_since else {
+            let Some(due) = win.release_at else {
                 continue;
             };
-            let due = since + RELEASE_SCRATCH_AFTER;
             if now >= due {
                 let device = &self.gpu.devices[win.surface.dev_id].device;
-                win.release_gpu_memory(device);
-                win.surface.release_extra_drawable(device);
+                if win.frames.holds_burst_target() {
+                    // The next frame is a lone one. Released only then, the target would still
+                    // count when that frame takes another drawable.
+                    win.frames.keep_for_lone_frames(device);
+                    let rest = now + (RELEASE_SCRATCH_AFTER - SPARSE_FRAME_GAP);
+                    win.release_at = Some(rest);
+                    next = Some(next.map_or(rest, |n| n.min(rest)));
+                } else {
+                    win.release_at = None;
+                    win.frames.release(device);
+                    win.surface.release_extra_drawable(device);
+                }
             } else {
                 next = Some(next.map_or(due, |n| n.min(due)));
             }

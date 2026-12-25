@@ -335,6 +335,7 @@ pub struct Renderer {
     engine: WgpuEngine,
     resolver: Resolver,
     image_atlas: Option<recording::ImageProxy>,
+    gradients: Option<render::GradientImage>,
     shaders: FullShaders,
     /// Feedback-driven bump buffer capacities (rugkit patch).
     bump: bump::BumpController,
@@ -408,6 +409,14 @@ pub struct RendererOptions {
     ///
     /// For much more discussion of expected usage patterns, see the documentation on that type.
     pub pipeline_cache: Option<wgpu::PipelineCache>,
+
+    /// The format of the textures this renderer draws into: `Rgba8Unorm` (the default) or
+    /// `Bgra8Unorm`, which most window surfaces use (rugkit patch). Anything else counts as
+    /// `Rgba8Unorm`.
+    ///
+    /// `Bgra8Unorm` needs [`wgpu::Features::BGRA8UNORM_STORAGE`]. With it, a surface
+    /// configured with [`wgpu::TextureUsages::STORAGE_BINDING`] can be drawn into directly.
+    pub output_format: wgpu::TextureFormat,
 }
 
 #[cfg(feature = "wgpu")]
@@ -421,6 +430,7 @@ impl Default for RendererOptions {
             #[cfg(not(target_os = "macos"))]
             num_init_threads: None,
             pipeline_cache: None,
+            output_format: wgpu::TextureFormat::Rgba8Unorm,
         }
     }
 }
@@ -457,6 +467,7 @@ impl Renderer {
             engine,
             resolver: Resolver::new(),
             image_atlas: None,
+            gradients: None,
             shaders,
             bump: bump::BumpController::new(),
             #[cfg(feature = "debug_layers")]
@@ -547,17 +558,44 @@ impl Renderer {
         self.settle_feedback(device);
         self.bump.shrink();
         self.engine.release_pool();
+        if let Some(gradients) = self.gradients.take() {
+            self.engine.release_image(gradients.proxy);
+        }
+        self.trim_atlas();
+    }
+
+    /// Keeps the scratch GPU memory the last frame used and releases the rest, for frames that
+    /// come one at a time (rugkit patch). A frame like the last one then allocates nothing. If
+    /// the bump buffers turn out larger than the frames since the last call needed, everything
+    /// is released and the next frame allocates ones that fit. Returns whether anything was
+    /// released.
+    pub fn fit_scratch(&mut self, device: &Device) -> bool {
+        self.settle_feedback(device);
+        let released = if self.bump.shrink() {
+            self.engine.release_pool();
+            true
+        } else {
+            self.engine.trim_pool_to_last()
+        };
+        self.trim_atlas() || released
+    }
+
+    /// Drops images the last frame didn't use. Returns whether the atlas was released.
+    fn trim_atlas(&mut self) -> bool {
         if self.resolver.trim_images()
             && let Some(atlas) = self.image_atlas.take()
         {
             self.engine.release_image(atlas);
+            return true;
         }
+        false
     }
 
-    /// Bytes of GPU scratch memory the renderer holds between frames: pooled buffers, plus
-    /// the bump buffer capacities the next frame will use (rugkit patch).
+    /// Bytes of GPU scratch memory the renderer holds between frames: pooled buffers and the
+    /// gradient texture (rugkit patch).
     pub fn scratch_bytes(&self) -> u64 {
-        self.engine.pooled_bytes()
+        let gradients = self.gradients.as_ref().map_or(0, |g| g.ramps.len() * 4);
+        self.engine.pooled_bytes() + gradients as u64
     }
 
     /// Bytes the bump-allocated buffers of the next frame will take, excluding the
@@ -595,6 +633,7 @@ impl Renderer {
             &mut self.resolver,
             &self.shaders,
             &mut self.image_atlas,
+            &mut self.gradients,
             params,
             &self.bump.capacity,
             !self.engine.mappable_bump,
@@ -741,6 +780,7 @@ impl Renderer {
         // the new atlas instead of treating them as clean cache hits.
         self.resolver = Resolver::new();
         self.image_atlas = None;
+        self.gradients = None;
         self.shaders = shaders;
         #[cfg(feature = "debug_layers")]
         {
@@ -856,6 +896,7 @@ impl Renderer {
             &mut self.resolver,
             &self.shaders,
             &mut self.image_atlas,
+            &mut self.gradients,
             params,
             robust,
         );

@@ -1,6 +1,7 @@
 //! The retained node tree: layout, animation stepping, painting, hit-testing and accessibility.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 
 use rugkit_layout::{Direction, LayoutId, LayoutStyle, LayoutTree};
@@ -181,7 +182,20 @@ pub(crate) struct Node {
     pub float_at: Option<Point>,
     /// The next layout puts this node and its children in place without animating them there.
     pub snap_layout: bool,
+    /// What layout asked of this text since it was last marked dirty, with the answers.
+    measured: Vec<Measured>,
 }
+
+/// One question layout asked a measured node, and the answer it got.
+struct Measured {
+    known: (Option<f64>, Option<f64>),
+    available_width: Option<f64>,
+    size: (f64, f64),
+}
+
+/// Questions remembered per node. Layout asks a handful; more pile up only while a window is
+/// being resized, and then the node is simply laid out again.
+const MAX_MEASURED: usize = 32;
 
 impl Node {
     fn transform(&self) -> Transform {
@@ -217,6 +231,12 @@ pub(crate) struct Tree {
     pub needs_layout: bool,
     /// A change of keyboard focus asked for by code, for [`crate::Ui`] to carry out.
     pub focus_request: Option<(NodeId, FocusRequest)>,
+    /// Text nodes whose text changed since the last layout. A set, because a hidden window's
+    /// texts can change any number of times before the next layout.
+    pub changed_text: HashSet<NodeId>,
+    /// How many times the tree was laid out.
+    #[cfg(test)]
+    pub layouts: usize,
     /// Something changed since the last frame.
     pub needs_frame: bool,
     /// Wakes the shell event loop when a reactive effect dirties the tree outside input.
@@ -233,6 +253,9 @@ impl Tree {
             has_modal: false,
             needs_layout: true,
             focus_request: None,
+            changed_text: HashSet::new(),
+            #[cfg(test)]
+            layouts: 0,
             needs_frame: true,
             waker: None,
         }
@@ -262,6 +285,7 @@ impl Tree {
         self.active_modal = None;
         self.has_modal = false;
         self.focus_request = None;
+        self.changed_text.clear();
         self.needs_layout = true;
         self.needs_frame = true;
     }
@@ -301,6 +325,7 @@ impl Tree {
                 on_context: None,
                 float_at: None,
                 snap_layout: false,
+                measured: Vec::new(),
             }
         })
     }
@@ -329,6 +354,7 @@ impl Tree {
     pub fn remove_subtree(&mut self, id: NodeId, removed: &mut Vec<Node>) {
         if let Some(node) = self.nodes.remove(id) {
             self.layout.remove(node.layout);
+            self.changed_text.remove(&id);
             for &child in &node.children {
                 self.remove_subtree(child, removed);
             }
@@ -347,67 +373,98 @@ impl Tree {
         }
     }
 
-    /// Changes a text node's string.
+    /// Changes a text node's string. Layout runs again only if the new text measures
+    /// differently (see [`Tree::update_layout`]).
     pub fn set_text(&mut self, id: NodeId, value: String) {
         let node = &mut self.nodes[id];
         if let Content::Text { text, .. } = &mut node.content
             && *text != value
         {
             *text = value;
-            self.layout.mark_dirty(node.layout);
-            self.needs_layout = true;
+            self.changed_text.insert(id);
+        }
+    }
+
+    /// Lays out the tree to fill `size` if anything that affects layout changed, or if the
+    /// window was `resized`.
+    ///
+    /// Layout depends on a text only through the sizes it measures. So a changed text that
+    /// gives the same answer to everything layout asked of the old one (a clock with tabular
+    /// digits, say) leaves every frame where it is, and layout is skipped.
+    pub fn update_layout(&mut self, size: Size, resized: bool, painter: &mut Painter<'_>) {
+        if !self.needs_layout && !resized {
+            let nodes = &self.nodes;
+            self.needs_layout = self.changed_text.iter().any(|&id| {
+                nodes.get(id).is_some_and(|node| {
+                    node.measured.is_empty()
+                        || node.measured.len() >= MAX_MEASURED
+                        || node
+                            .measured
+                            .iter()
+                            .any(|m| measure(node, m.known, m.available_width, painter) != m.size)
+                })
+            });
+            if !self.needs_layout {
+                self.changed_text.clear();
+            }
+        }
+        if self.needs_layout || resized {
+            self.compute_layout(size, painter);
         }
     }
 
     /// Lays out the tree to fill `size` and retargets every node's frame.
-    pub fn compute_layout(&mut self, size: Size, painter: &mut Painter<'_>) {
+    fn compute_layout(&mut self, size: Size, painter: &mut Painter<'_>) {
+        for id in std::mem::take(&mut self.changed_text) {
+            if let Some(node) = self.nodes.get_mut(id) {
+                node.measured.clear();
+                self.layout.mark_dirty(node.layout);
+            }
+        }
         let Some(root) = self.root else { return };
+        #[cfg(test)]
+        {
+            self.layouts += 1;
+        }
         self.update_style(root, |s| {
             s.width = rugkit_layout::Length::Px(size.width);
             s.height = rugkit_layout::Length::Px(size.height);
         });
         let nodes = &self.nodes;
         let root_layout = nodes[root].layout;
+        let mut answers = Vec::new();
         self.layout.compute(
             root_layout,
             (size.width, size.height),
-            |key, known, avail_w| {
-                let Some(node) = nodes.get(NodeId::from(KeyData::from_ffi(key))) else {
+            |key, known, available_width| {
+                let id = NodeId::from(KeyData::from_ffi(key));
+                let Some(node) = nodes.get(id) else {
                     return (0.0, 0.0);
                 };
-                match &node.content {
-                    Content::Text {
-                        text,
-                        style,
-                        elide: true,
-                    } => {
-                        // Natural width, but free to shrink: the overflow is elided.
-                        let s = painter.measure_text(text, None, style);
-                        let w = avail_w.map_or(s.width, |a| s.width.min(a));
-                        (
-                            known.0.unwrap_or(w.ceil()),
-                            known.1.unwrap_or(s.height.ceil()),
-                        )
-                    }
-                    Content::Text { text, style, .. } => {
-                        // The width layout knows includes the padding, the one it offers doesn't.
-                        let padding = node.style.padding.left + node.style.padding.right;
-                        let max = known.0.map(|w| (w - padding).max(0.0)).or(avail_w);
-                        let s = painter.measure_text(text, max, style);
-                        (
-                            known.0.unwrap_or(s.width.ceil()),
-                            known.1.unwrap_or(s.height.ceil()),
-                        )
-                    }
-                    Content::TextInput(state) => {
-                        let line_h = f64::from(state.style.size * state.style.line_height).ceil();
-                        (known.0.unwrap_or(240.0), known.1.unwrap_or(line_h))
-                    }
-                    Content::Sized(_, (w, h)) => (known.0.unwrap_or(*w), known.1.unwrap_or(*h)),
-                    Content::None | Content::Custom(_) => (0.0, 0.0),
+                let size = measure(node, known, available_width, painter);
+                if matches!(node.content, Content::Text { .. }) {
+                    answers.push((
+                        id,
+                        Measured {
+                            known,
+                            available_width,
+                            size,
+                        },
+                    ));
                 }
+                size
             },
         );
+        for (id, answer) in answers {
+            let measured = &mut self.nodes[id].measured;
+            if measured.len() < MAX_MEASURED
+                && !measured
+                    .iter()
+                    .any(|m| (m.known, m.available_width) == (answer.known, answer.available_width))
+            {
+                measured.push(answer);
+            }
+        }
         self.place(root, Point::ZERO, false);
         self.needs_layout = false;
     }
@@ -1109,6 +1166,46 @@ fn paint_elevation(
         )
         .with_spread(-(e * 0.35).min(4.0)),
     );
+}
+
+/// The size `content` takes up, for any dimension layout doesn't already know.
+fn measure(
+    node: &Node,
+    known: (Option<f64>, Option<f64>),
+    available_width: Option<f64>,
+    painter: &mut Painter<'_>,
+) -> (f64, f64) {
+    match &node.content {
+        Content::Text {
+            text,
+            style,
+            elide: true,
+        } => {
+            // Natural width, but free to shrink: the overflow is elided.
+            let s = painter.measure_text(text, None, style);
+            let w = available_width.map_or(s.width, |a| s.width.min(a));
+            (
+                known.0.unwrap_or(w.ceil()),
+                known.1.unwrap_or(s.height.ceil()),
+            )
+        }
+        Content::Text { text, style, .. } => {
+            // The width layout knows includes the padding, the one it offers doesn't.
+            let padding = node.style.padding.left + node.style.padding.right;
+            let max = known.0.map(|w| (w - padding).max(0.0)).or(available_width);
+            let s = painter.measure_text(text, max, style);
+            (
+                known.0.unwrap_or(s.width.ceil()),
+                known.1.unwrap_or(s.height.ceil()),
+            )
+        }
+        Content::TextInput(state) => {
+            let line_h = f64::from(state.style.size * state.style.line_height).ceil();
+            (known.0.unwrap_or(240.0), known.1.unwrap_or(line_h))
+        }
+        Content::Sized(_, (w, h)) => (known.0.unwrap_or(*w), known.1.unwrap_or(*h)),
+        Content::None | Content::Custom(_) => (0.0, 0.0),
+    }
 }
 
 /// Shared handle to the tree, captured by the effects that keep nodes in sync with signals.

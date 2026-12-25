@@ -9,11 +9,11 @@ rugkit renders with vello, which runs a series of compute passes each frame. Tho
 - Each frame reports how much of each buffer it used. When a frame uses more than three quarters of a buffer, the next frame gets one twice the size it used.
 - If a frame overflows anyway (a sudden jump in content), rugkit redraws it at once with larger buffers, so the frame never shows with missing pieces.
 - After a window has been idle for one second, rugkit shrinks the buffers back to fit the busiest frame since the last shrink and frees the pooled GPU buffers. The next frame after idle reallocates what it needs.
-- A frame that comes on its own, after at least half a second without frames (a clock ticking once a second, say), frees them as soon as it's presented, since the next frame is unlikely to come soon enough to reuse them.
+- A *lone* frame, one that comes after at least half a second without frames (a clock ticking once a second, say), keeps the buffers it used, usually a few megabytes, for three seconds. A next one much like it then needs no new memory, and allocating would take more CPU time than drawing. Buffers it didn't use are freed as soon as it's presented; if they were sized for a busier frame, all are, and the next frame allocates ones that fit.
 
 On Apple silicon the usage report is read straight from the GPU's memory, so this costs no measurable frame time.
 
-vello draws into a render target the size of the window, which is copied to the system's drawable surface for display. The render target is freed whenever the scratch buffers are (the presented surface keeps showing the frame) and recreated by the next frame. The system keeps one drawable surface on screen and, while frames keep coming, one more to draw the next frame into. A third is allowed only while frames follow each other closely, so that a late frame doesn't hold up an animation; it's given back once the window has been idle for a second, or at the next frame that comes on its own. In practice a simple window such as `hello` idles at about 32 MB, and the `finance` dashboard at about 44 MB (base M1, Retina display; see `PLAN.md` § Status for current measurements).
+A lone frame is drawn straight into the surface the system shows, where the GPU allows it (Macs do). Frames that follow each other closely go through a render target the size of the window first, which lets the CPU move on without waiting to learn whether a frame overflowed. The target is freed at most half a second after the last such frame, when no later frame would use it (the presented surface keeps showing the frame). Where the GPU can't draw into the surface, every frame uses the target, and it's freed after a second. The system keeps one drawable surface on screen and, while frames keep coming, one more to draw the next frame into. A third is allowed only while frames follow each other closely, so that a late frame doesn't hold up an animation; it's given back once the window has been idle for a second, or at the next lone frame. In practice a simple window such as `hello` idles at about 32 MB, and the `finance` dashboard at about 44 MB (base M1, Retina display; see `PLAN.md` § Status for current measurements).
 
 ## Timers and background threads
 
@@ -30,7 +30,7 @@ fn woken(&mut self) -> bool {
 
 Work done in `draw` instead still shows, but it costs a frame for every wake. Set a signal only when its value changes (`set_if_changed`), and wake only as often as the screen can change: a position shown in whole seconds needs a wake once a second, not more. Show changing numbers with `.tabular_numbers()` (see [Styling](styling.md#typography--fonts)): with proportional digits a ticking label changes width, and the layout around it animates after every tick, which costs many frames instead of one. The `music_library` example's `--playing` mode is a working reference.
 
-Every frame has a fixed cost, however little changed, because rugkit redraws the whole window. On a base M1 a full-size window that redraws once a second uses 80 to 100 MB and 1.0 to 1.3% of a CPU core; a window that only clears and presents through wgpu already uses 0.5%.
+Every frame has a fixed cost, however little changed, because rugkit redraws the whole window. On a base M1 a full-size window that redraws once a second uses 80 to 100 MB and about 0.5% of a CPU core; most of that is what presenting any frame through wgpu costs.
 
 ## Saving when the app quits
 

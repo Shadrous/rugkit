@@ -33,7 +33,10 @@ until a new one needs their place.
 
 The engine also opens a compute pass for every dispatch. wgpu records each pass, and the
 barriers before it, as separate native command buffers, so every frame paid for dozens of
-them in CPU time and Metal's per-command-buffer memory.
+them in CPU time and Metal's per-command-buffer memory. Nothing else is carried over from
+one frame to the next either: each frame stages its uploads in new buffers, creates every bind
+group and recreates the gradient texture, which for a small frame costs more CPU time than
+encoding the work.
 
 ## What changed
 
@@ -52,8 +55,13 @@ them in CPU time and Metal's per-command-buffer memory.
   reports a past frame's overflow so the caller can redraw it. `settle` waits for
   outstanding readbacks. `release_scratch` shrinks the buffers, empties the pool and trims
   the image atlas; if the atlas shrank, the next frame uploads its images again.
-  `scratch_bytes` and `bump_capacity_bytes` report sizes. `render_to_texture` keeps its
-  signature and now adapts capacity from feedback.
+  `fit_scratch` is for a renderer that draws small frames one at a time: it keeps the
+  buffers the last frame used, unless they turn out larger than needed. `scratch_bytes` and
+  `bump_capacity_bytes` report sizes. `render_to_texture` keeps its signature and now adapts
+  capacity from feedback.
+  `RendererOptions::output_format` lets the renderer write `Bgra8Unorm` textures, so it can
+  draw straight into a window's surface.
+- **`vello` `shaders.rs`:** points the fine shaders' output binding at that format.
 - **`vello` `wgpu_engine.rs`:** the resource pool ages buffers out after 120 frames
   unused and can be cleared, and a persistent image can be destroyed. On unified-memory
   GPUs (`MAPPABLE_PRIMARY_BUFFERS`) the bump buffer is created mappable and read in place,
@@ -61,14 +69,19 @@ them in CPU time and Metal's per-command-buffer memory.
   does with `debug_layers`. Consecutive dispatches share one compute pass, which ends only
   when a copy or clear comes between them (each dispatch is its own usage scope, so wgpu
   still orders their reads and writes). With the `wgpu-profiler` feature each dispatch keeps
-  its own pass, which its timings need.
+  its own pass, which its timings need. Also with `MAPPABLE_PRIMARY_BUFFERS`, the scene and
+  config are written straight into mapped buffers that are reused once the GPU is done with
+  them. Bind groups are cached by the resources they bind, and forgotten when one of those is
+  destroyed or after 120 to 240 frames unused.
 - **`vello` `render.rs`:** passes the capacity into the render config and always returns
   the bump buffer so it can be read back. Coarse rasterization runs in robust mode when
-  the copy fallback is used.
+  the copy fallback is used. The gradient texture is kept while the gradients stay the same.
 
 An overflowing vello frame aborts its fine pass, so the target keeps the previous frame's
-pixels. With one persistent render target (what `rugkit-shell` uses), an overflow shows a
-repeated frame, never garbage. The shell then redraws it immediately.
+pixels. With one persistent render target (what `rugkit-shell` uses for frames that follow
+each other closely), an overflow shows a repeated frame, never garbage, and the shell then
+redraws it immediately. A window's surface holds no previous frame, so frames drawn straight
+into it must use `render_to_texture_checked`.
 
 ## Updating
 
@@ -84,4 +97,5 @@ repeated frame, never garbage. The shell then redraws it immediately.
 4. Run the `bump` tests:
    `cd vendor/vello && CARGO_TARGET_DIR=../../target/vendor cargo test --lib bump`, and all
    of `vello_encoding`'s tests the same way (`cargo test` inside `vendor/vello_encoding`),
-   then delete the `Cargo.lock` files they leave behind.
+   then delete the `Cargo.lock` files they leave behind. `cargo test -p rugkit-shell frame`
+   compares the pixels of the patched paths with those of a new renderer.

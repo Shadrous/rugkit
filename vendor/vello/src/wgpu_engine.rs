@@ -5,6 +5,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wgpu::{
     BindGroup, BindGroupLayout, Buffer, BufferUsages, CommandEncoder, CommandEncoderDescriptor,
@@ -46,6 +48,22 @@ pub(crate) struct WgpuEngine {
     pub(crate) mappable_bump: bool,
     /// The last recording's bump buffer, when `mappable_bump` (rugkit patch).
     finished_bump: Option<Buffer>,
+    /// Bind groups of earlier recordings (rugkit patch).
+    bind_groups: BindGroupCache,
+}
+
+/// Bind groups kept for recordings that use the same buffers again, which frames of a steady
+/// size do (rugkit patch). Creating them anew is a large part of the CPU time of a small frame.
+#[derive(Default)]
+struct BindGroupCache {
+    groups: HashMap<(usize, Vec<BoundResource>), (BindGroup, u64)>,
+}
+
+/// What a bind group holds on to at one binding.
+#[derive(PartialEq, Eq, Hash)]
+enum BoundResource {
+    Buffer(Buffer, u64, u64),
+    Image(TextureView),
 }
 
 /// Label of Vello's bump allocator buffer.
@@ -180,8 +198,19 @@ impl PassEncoder {
 #[derive(Default)]
 struct ResourcePool {
     bufs: HashMap<BufferProperties, Vec<(Buffer, u64)>>,
+    /// Buffers the CPU writes straight into, with no staging copy (rugkit patch). One is
+    /// reusable once the GPU has finished with it and it's mapped again.
+    uploads: HashMap<BufferProperties, Vec<UploadBuffer>>,
     /// Number of completed recordings.
     generation: u64,
+    /// Pooled buffers were destroyed, so bind groups may refer to buffers that are gone.
+    destroyed: bool,
+}
+
+struct UploadBuffer {
+    buffer: Buffer,
+    mapped: Arc<AtomicBool>,
+    returned: u64,
 }
 
 /// Recordings an idle pooled buffer survives (about two seconds at 60 frames per second).
@@ -465,6 +494,14 @@ impl WgpuEngine {
                     transient_map
                         .bufs
                         .insert(buf_proxy.id, TransientBuf::Cpu(bytes));
+                    // Debug layers copy and draw from uploaded buffers.
+                    if self.mappable_bump && !cfg!(feature = "debug_layers") {
+                        let buf = self
+                            .pool
+                            .upload(buf_proxy, bytes, BufferUsages::STORAGE, device);
+                        self.bind_map.insert_buf(buf_proxy, buf);
+                        continue;
+                    }
                     // TODO: restrict VERTEX usage to "debug_layers" feature?
                     let usage = BufferUsages::COPY_SRC
                         | BufferUsages::COPY_DST
@@ -482,6 +519,13 @@ impl WgpuEngine {
                     transient_map
                         .bufs
                         .insert(buf_proxy.id, TransientBuf::Cpu(bytes));
+                    if self.mappable_bump {
+                        let buf = self
+                            .pool
+                            .upload(buf_proxy, bytes, BufferUsages::UNIFORM, device);
+                        self.bind_map.insert_buf(buf_proxy, buf);
+                        continue;
+                    }
                     let usage = BufferUsages::UNIFORM | BufferUsages::COPY_DST;
                     // Same consideration as above
                     let buf = self
@@ -627,6 +671,8 @@ impl WgpuEngine {
                                 device,
                                 queue,
                                 &mut encoder,
+                                &mut self.bind_groups,
+                                shader_id.0,
                                 &wgpu_shader.bind_group_layout,
                                 bindings,
                                 self.mappable_bump,
@@ -681,6 +727,8 @@ impl WgpuEngine {
                                 device,
                                 queue,
                                 &mut encoder,
+                                &mut self.bind_groups,
+                                shader_id.0,
                                 &wgpu_shader.bind_group_layout,
                                 bindings,
                                 self.mappable_bump,
@@ -735,6 +783,8 @@ impl WgpuEngine {
                         device,
                         queue,
                         &mut encoder,
+                        &mut self.bind_groups,
+                        draw_params.shader_id.0,
                         &shader.bind_group_layout,
                         &draw_params.resources,
                         self.mappable_bump,
@@ -877,6 +927,10 @@ impl WgpuEngine {
                     usages: gpu_buf.usage(),
                     name: buf.label,
                 };
+                if gpu_buf.usage().contains(BufferUsages::MAP_WRITE) {
+                    self.pool.recycle_upload(props, gpu_buf);
+                    continue;
+                }
                 let generation = self.pool.generation;
                 self.pool
                     .bufs
@@ -887,10 +941,12 @@ impl WgpuEngine {
         }
         self.pool.generation += 1;
         self.pool.trim(POOL_MAX_AGE);
+        self.trim_bind_groups();
         for id in free_images {
             if let Some((texture, _view)) = self.bind_map.image_map.remove(&id) {
                 // TODO: have a pool to avoid needless re-allocation
                 texture.destroy();
+                self.bind_groups.groups.clear();
             }
         }
         Ok(())
@@ -937,12 +993,34 @@ impl WgpuEngine {
     /// Destroys all pooled scratch buffers (rugkit patch). They're recreated on demand.
     pub(crate) fn release_pool(&mut self) {
         self.pool.clear();
+        self.trim_bind_groups();
+    }
+
+    /// Destroys the pooled buffers the last recording didn't use (rugkit patch). Returns whether
+    /// there were any.
+    pub(crate) fn trim_pool_to_last(&mut self) -> bool {
+        let trimmed = self.pool.trim(1);
+        self.trim_bind_groups();
+        trimmed
+    }
+
+    /// Forgets bind groups that may refer to destroyed buffers, and those long unused.
+    fn trim_bind_groups(&mut self) {
+        let generation = self.pool.generation;
+        if std::mem::take(&mut self.pool.destroyed) {
+            self.bind_groups.groups.clear();
+        } else if generation.is_multiple_of(POOL_MAX_AGE) {
+            self.bind_groups
+                .groups
+                .retain(|_, (_, used)| generation - *used < POOL_MAX_AGE);
+        }
     }
 
     /// Destroys a persistent image (rugkit patch). The next recording must use a new proxy.
     pub(crate) fn release_image(&mut self, proxy: ImageProxy) {
         if let Some((texture, _view)) = self.bind_map.image_map.remove(&proxy.id) {
             texture.destroy();
+            self.bind_groups.groups.clear();
         }
     }
 
@@ -1166,19 +1244,89 @@ impl ResourcePool {
         })
     }
 
-    /// Destroys buffers that haven't been reused for `max_age` recordings.
-    fn trim(&mut self, max_age: u64) {
+    /// A buffer holding `bytes`, written by the CPU in place (rugkit patch).
+    fn upload(
+        &mut self,
+        proxy: &BufferProxy,
+        bytes: &[u8],
+        usage: BufferUsages,
+        device: &Device,
+    ) -> Buffer {
+        let props = BufferProperties {
+            size: Self::size_class(proxy.size, SIZE_CLASS_BITS),
+            usages: usage | BufferUsages::MAP_WRITE,
+            name: proxy.name,
+        };
+        let reused = self.uploads.get_mut(&props).and_then(|bufs| {
+            let ready = bufs
+                .iter()
+                .rposition(|b| b.mapped.load(Ordering::Acquire))?;
+            Some(bufs.swap_remove(ready).buffer)
+        });
+        let buffer = reused.unwrap_or_else(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(proxy.name),
+                size: props.size,
+                usage: props.usages,
+                mapped_at_creation: true,
+            })
+        });
+        buffer
+            .slice(..bytes.len() as u64)
+            .get_mapped_range_mut()
+            .expect("the buffer is mapped")
+            .copy_from_slice(bytes);
+        buffer.unmap();
+        buffer
+    }
+
+    /// Takes back an upload buffer that a submitted recording uses, and maps it again for when
+    /// the GPU is done (rugkit patch).
+    fn recycle_upload(&mut self, props: BufferProperties, buffer: Buffer) {
+        let mapped = Arc::new(AtomicBool::new(false));
+        let done = mapped.clone();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Write, move |result| {
+                done.store(result.is_ok(), Ordering::Release);
+            });
+        let returned = self.generation;
+        self.uploads.entry(props).or_default().push(UploadBuffer {
+            buffer,
+            mapped,
+            returned,
+        });
+    }
+
+    /// Destroys buffers that haven't been reused for `max_age` recordings. Returns whether there
+    /// were any.
+    fn trim(&mut self, max_age: u64) -> bool {
         let generation = self.generation;
-        self.bufs.retain(|_, bufs| {
-            bufs.retain(|(buf, returned)| {
-                let keep = generation.saturating_sub(*returned) <= max_age;
+        let mut destroyed = false;
+        self.uploads.retain(|_, bufs| {
+            bufs.retain(|upload| {
+                let keep = generation.saturating_sub(upload.returned) <= max_age;
                 if !keep {
-                    buf.destroy();
+                    upload.buffer.destroy();
+                    destroyed = true;
                 }
                 keep
             });
             !bufs.is_empty()
         });
+        self.bufs.retain(|_, bufs| {
+            bufs.retain(|(buf, returned)| {
+                let keep = generation.saturating_sub(*returned) <= max_age;
+                if !keep {
+                    buf.destroy();
+                    destroyed = true;
+                }
+                keep
+            });
+            !bufs.is_empty()
+        });
+        self.destroyed |= destroyed;
+        destroyed
     }
 
     /// Destroys every pooled buffer.
@@ -1188,6 +1336,10 @@ impl ResourcePool {
                 buf.destroy();
             }
         }
+        for upload in self.uploads.drain().flat_map(|(_, bufs)| bufs) {
+            upload.buffer.destroy();
+        }
+        self.destroyed = true;
     }
 
     /// Bytes held by pooled buffers.
@@ -1195,6 +1347,11 @@ impl ResourcePool {
         self.bufs
             .iter()
             .map(|(props, bufs)| props.size * bufs.len() as u64)
+            .chain(
+                self.uploads
+                    .iter()
+                    .map(|(props, bufs)| props.size * bufs.len() as u64),
+            )
             .sum()
     }
 
@@ -1288,6 +1445,8 @@ impl<'a> TransientBindMap<'a> {
         device: &Device,
         queue: &Queue,
         encoder: &mut PassEncoder,
+        cache: &mut BindGroupCache,
+        shader: usize,
         layout: &BindGroupLayout,
         bindings: &[ResourceProxy],
         mappable_bump: bool,
@@ -1368,6 +1527,38 @@ impl<'a> TransientBindMap<'a> {
                 }
             }
         }
+        // External images, like the one being drawn into, are new to every recording.
+        let key = (!bindings.iter().any(|proxy| match proxy {
+            ResourceProxy::Image(proxy) => self.images.contains_key(&proxy.id),
+            _ => false,
+        }))
+        .then(|| {
+            let buffer = |proxy: &BufferProxy| match self.bufs.get(&proxy.id) {
+                Some(TransientBuf::Gpu(b)) => (*b).clone(),
+                _ => bind_map.get_gpu_buf(proxy.id).unwrap().clone(),
+            };
+            let resources = bindings
+                .iter()
+                .map(|proxy| match proxy {
+                    ResourceProxy::Buffer(proxy) => BoundResource::Buffer(buffer(proxy), 0, 0),
+                    ResourceProxy::BufferRange {
+                        proxy,
+                        offset,
+                        size,
+                    } => BoundResource::Buffer(buffer(proxy), *offset, *size),
+                    ResourceProxy::Image(proxy) => {
+                        BoundResource::Image(bind_map.image_map[&proxy.id].1.clone())
+                    }
+                })
+                .collect();
+            (shader, resources)
+        });
+        if let Some(key) = &key
+            && let Some((group, used)) = cache.groups.get_mut(key)
+        {
+            *used = pool.generation;
+            return group.clone();
+        }
         let entries = bindings
             .iter()
             .enumerate()
@@ -1414,11 +1605,15 @@ impl<'a> TransientBindMap<'a> {
                 }
             })
             .collect::<Vec<_>>();
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout,
             entries: &entries,
-        })
+        });
+        if let Some(key) = key {
+            cache.groups.insert(key, (group.clone(), pool.generation));
+        }
+        group
     }
 
     fn create_cpu_resources(

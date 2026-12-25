@@ -19,6 +19,13 @@ enum AtlasProxyAction {
     Resized,
 }
 
+/// The gradient ramps of the last render and the image that holds them, kept for as long as the
+/// ramps stay the same (rugkit patch). Without gradients it's a blank pixel.
+pub struct GradientImage {
+    pub(crate) proxy: ImageProxy,
+    pub(crate) ramps: Vec<u32>,
+}
+
 /// State for a render in progress.
 pub struct Render {
     /// Capacities of the bump-allocated buffers (rugkit patch).
@@ -88,6 +95,7 @@ pub(crate) fn render_full(
     resolver: &mut Resolver,
     shaders: &FullShaders,
     image_atlas: &mut Option<ImageProxy>,
+    gradients: &mut Option<GradientImage>,
     params: &RenderParams,
     capacity: &vello_encoding::BumpCapacity,
     download_bump: bool,
@@ -97,6 +105,7 @@ pub(crate) fn render_full(
         resolver,
         shaders,
         image_atlas,
+        gradients,
         params,
         capacity,
         download_bump,
@@ -115,6 +124,7 @@ pub(crate) fn render_encoding_full(
     resolver: &mut Resolver,
     shaders: &FullShaders,
     image_atlas: &mut Option<ImageProxy>,
+    gradients: &mut Option<GradientImage>,
     params: &RenderParams,
     capacity: &vello_encoding::BumpCapacity,
     download_bump: bool,
@@ -126,6 +136,7 @@ pub(crate) fn render_encoding_full(
         resolver,
         shaders,
         image_atlas,
+        gradients,
         params,
         download_bump,
     );
@@ -163,6 +174,7 @@ impl Render {
         resolver: &mut Resolver,
         shaders: &FullShaders,
         persistent_image_atlas: &mut Option<ImageProxy>,
+        gradients: &mut Option<GradientImage>,
         params: &RenderParams,
         robust: bool,
     ) -> Recording {
@@ -171,17 +183,31 @@ impl Render {
         let mut packed = vec![];
 
         let (layout, ramps, images) = resolver.resolve(encoding, &mut packed);
-        let gradient_image = if ramps.height == 0 {
-            ResourceProxy::new_image(1, 1, ImageFormat::Rgba8)
-        } else {
-            let data: &[u8] = bytemuck::cast_slice(ramps.data);
-            ResourceProxy::Image(recording.upload_image(
-                ramps.width,
-                ramps.height,
-                ImageFormat::Rgba8,
-                data,
-            ))
+        let ramps_data: &[u32] = bytemuck::cast_slice(ramps.data);
+        let gradient_image = match gradients {
+            Some(last) if last.ramps == ramps_data => last.proxy,
+            last => {
+                if let Some(last) = last.take() {
+                    recording.free_image(last.proxy);
+                }
+                let proxy = if ramps.height == 0 {
+                    ImageProxy::new(1, 1, ImageFormat::Rgba8)
+                } else {
+                    recording.upload_image(
+                        ramps.width,
+                        ramps.height,
+                        ImageFormat::Rgba8,
+                        bytemuck::cast_slice::<u32, u8>(ramps_data),
+                    )
+                };
+                *last = Some(GradientImage {
+                    proxy,
+                    ramps: ramps_data.to_vec(),
+                });
+                proxy
+            }
         };
+        let gradient_image = ResourceProxy::Image(gradient_image);
         let atlas_width = images.width.max(1);
         let atlas_height = images.height.max(1);
         let (image_atlas, atlas_proxy_action) = match persistent_image_atlas {
@@ -536,7 +562,7 @@ impl Render {
         recording.free_resource(draw_monoid_buf);
         recording.free_resource(bin_header_buf);
         recording.free_resource(path_buf);
-        let out_image = ImageProxy::new(params.width, params.height, ImageFormat::Rgba8);
+        let out_image = ImageProxy::new(params.width, params.height, shaders.output_format);
         let blend_spill_buf = BufferProxy::new(
             buffer_sizes.blend_spill.size_in_bytes().into(),
             "vello.blend_spill",
@@ -649,7 +675,6 @@ impl Render {
         recording.free_resource(fine.tile_buf);
         recording.free_resource(fine.segments_buf);
         recording.free_resource(fine.ptcl_buf);
-        recording.free_resource(fine.gradient_image);
         recording.free_resource(fine.info_bin_data_buf);
         recording.free_resource(fine.blend_spill_buf);
         // TODO: make mask buf persistent
