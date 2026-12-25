@@ -643,6 +643,32 @@ mod tests {
     }
 
     /// The window redraws after a dropped frame, and by then the content may have grown again.
+    /// A window that sits idle keeps what lone frames need first and releases everything later.
+    /// The next frame must fit at once: each time it doesn't, it's drawn again.
+    #[test]
+    fn a_frame_like_the_last_fits_at_once_after_an_idle_spell() {
+        let Some(gpu) = Gpu::new() else { return };
+        let usage = FrameRenderer::surface_usage(&gpu.device, FORMAT, wgpu::TextureUsages::all());
+        let mut frames = FrameRenderer::new(&gpu.device, FORMAT, usage).unwrap();
+        let mut canvas = Canvas::new();
+        let mut capacity = Vec::new();
+        for i in 0..6 {
+            let mut painter = canvas.begin_frame(2.0);
+            random_scene(&mut painter, &mut Rng(3), 3000, (640.0, 400.0), 0);
+            let surface = gpu.surface(usage, 1280, 800, &mut Rng(i));
+            gpu.frame(&mut frames, &canvas, Color::BLACK, &surface, i % 2 == 0);
+            frames.keep_for_lone_frames(&gpu.device);
+            frames.release(&gpu.device);
+            capacity.push(frames.renderer.bump_capacity_bytes());
+        }
+        let fitted = capacity[0];
+        assert!(
+            fitted > 4 << 20,
+            "the frame must need more than the minimum"
+        );
+        assert_eq!(capacity, [fitted; 6]);
+    }
+
     /// The target now lags behind, so that redraw must be complete whatever it takes, whether
     /// the window waited to hear about the drop or the next frame finds out.
     #[test]

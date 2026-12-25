@@ -86,8 +86,8 @@ const PTCL_INCREMENT: u32 = 256;
 /// Fits the bump capacities to GPU feedback.
 pub(crate) struct BumpController {
     pub capacity: BumpCapacity,
-    /// Peak usage since the last shrink.
-    peak: Usage,
+    /// Peak usage since the last shrink, or `None` without a frame since then.
+    peak: Option<Usage>,
     pending: VecDeque<Pending>,
     /// An overflow was seen since the last call to `take_overflow`.
     overflowed: bool,
@@ -97,7 +97,7 @@ impl BumpController {
     pub fn new() -> Self {
         Self {
             capacity: MIN_CAPACITY,
-            peak: Usage::default(),
+            peak: None,
             pending: VecDeque::new(),
             overflowed: false,
         }
@@ -170,7 +170,7 @@ impl BumpController {
             bump.failed,
             self.capacity
         );
-        self.peak = self.peak.max(used);
+        self.peak = Some(self.peak.map_or(used, |peak| peak.max(used)));
         let cap = &mut self.capacity;
         let failed = bump.failed != 0;
         let mut overflow = failed;
@@ -206,9 +206,12 @@ impl BumpController {
     }
 
     /// Fits capacities to twice the peak usage since the last shrink (never below the
-    /// minimum), then starts a new peak window. Returns whether any capacity shrank.
+    /// minimum), then starts a new peak window. Returns whether any capacity shrank. Without
+    /// a frame since the last shrink the capacities still fit, and stay.
     pub fn shrink(&mut self) -> bool {
-        let peak = std::mem::take(&mut self.peak);
+        let Some(peak) = self.peak.take() else {
+            return false;
+        };
         let before = self.capacity;
         let fit = |cap: &mut u32, used: u32, min: u32| {
             let target = grow_to(used, min).max(min);
@@ -277,6 +280,9 @@ mod tests {
         assert!(big >= 1 << 21);
         // The peak window still holds the big frame: no shrink below it.
         c.shrink();
+        assert_eq!(c.capacity.lines, big);
+        // Shrinking again before the next frame says nothing about what it needs.
+        assert!(!c.shrink());
         assert_eq!(c.capacity.lines, big);
         // A quiet window shrinks back to the floor.
         c.observe(&bump(100, 0));
