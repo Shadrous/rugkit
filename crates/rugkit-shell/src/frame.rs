@@ -196,6 +196,11 @@ impl FrameRenderer {
         dropped
     }
 
+    /// Whether a burst left its target behind, which lone frames don't use.
+    pub fn holds_burst_target(&self) -> bool {
+        self.direct && self.target.is_some()
+    }
+
     /// Keeps what the next lone frame can use, and releases the rest at once: the target,
     /// which it skips, and scratch buffers the last frame didn't use.
     pub fn keep_for_lone_frames(&mut self, device: &wgpu::Device) {
@@ -742,9 +747,10 @@ mod tests {
             let surface = gpu.surface(usage, 1280, 800, &mut rng);
             gpu.frame(&mut frames, &canvas, Color::BLACK, &surface, i > 0);
             assert_eq!(frames.target.is_some(), i == 0);
+            assert_eq!(frames.holds_burst_target(), i == 0);
             let drawing = frames.renderer.scratch_bytes();
             frames.keep_for_lone_frames(&gpu.device);
-            assert!(frames.target.is_none());
+            assert!(frames.target.is_none() && !frames.holds_burst_target());
             held.push((drawing, frames.renderer.scratch_bytes()));
         }
         let (drawing, kept) = held[7];

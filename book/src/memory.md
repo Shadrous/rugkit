@@ -8,7 +8,7 @@ rugkit renders with vello, which runs a series of compute passes each frame. Tho
 
 - Each frame reports how much of each buffer it used. When a frame uses more than three quarters of a buffer, the next frame gets one twice the size it used.
 - If a frame overflows anyway (a sudden jump in content), rugkit redraws it at once with larger buffers, so the frame never shows with missing pieces.
-- After a window has been idle for one second, rugkit shrinks the buffers back to fit the busiest frame since the last shrink and frees the pooled GPU buffers. The next frame after idle reallocates what it needs.
+- After a window has been idle for one second, rugkit shrinks the buffers back to fit the busiest frame since the last shrink and frees the pooled GPU buffers. The window-sized texture that the frames of a burst share goes after half a second. The next frame after idle reallocates what it needs.
 - A *lone* frame, one that comes after at least half a second without frames (a clock ticking once a second, say), keeps the buffers it used, usually a few megabytes, for three seconds. A next one much like it then needs no new memory, and allocating would take more CPU time than drawing. Buffers it didn't use are freed as soon as it's presented; if they were sized for a busier frame, all are, and the next frame allocates ones that fit.
 
 On Apple silicon the usage report is read straight from the GPU's memory, so this costs no measurable frame time.

@@ -659,7 +659,8 @@ struct WindowState {
 }
 
 /// How long a window stays idle before the GPU memory it only needs while drawing (the
-/// renderer's scratch buffers and the vello target) is released.
+/// renderer's scratch buffers and the vello target) is released. Where lone frames skip the
+/// target, it goes after [`SPARSE_FRAME_GAP`] already, when no frame can use it any more.
 ///
 /// Long enough that bursts of frames (typing, hover) reuse it, short enough that an idle app
 /// holds only what it shows.
@@ -1031,6 +1032,8 @@ impl Shell {
                     RELEASE_FITTED_SCRATCH_AFTER
                 };
                 win.release_at = Some(Instant::now() + wait);
+            } else if win.frames.holds_burst_target() {
+                win.release_at = Some(Instant::now() + SPARSE_FRAME_GAP);
             } else {
                 win.release_at = Some(Instant::now() + RELEASE_SCRATCH_AFTER);
             }
@@ -1080,9 +1083,18 @@ impl ApplicationHandler<UserEvent> for Shell {
             };
             if now >= due {
                 let device = &self.gpu.devices[win.surface.dev_id].device;
-                win.release_at = None;
-                win.frames.release(device);
-                win.surface.release_extra_drawable(device);
+                if win.frames.holds_burst_target() {
+                    // The next frame is a lone one. Released only then, the target would still
+                    // count when that frame takes another drawable.
+                    win.frames.keep_for_lone_frames(device);
+                    let rest = now + (RELEASE_SCRATCH_AFTER - SPARSE_FRAME_GAP);
+                    win.release_at = Some(rest);
+                    next = Some(next.map_or(rest, |n| n.min(rest)));
+                } else {
+                    win.release_at = None;
+                    win.frames.release(device);
+                    win.surface.release_extra_drawable(device);
+                }
             } else {
                 next = Some(next.map_or(due, |n| n.min(due)));
             }
