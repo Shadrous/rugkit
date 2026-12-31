@@ -4,7 +4,7 @@
 
 rugkit is a Rust GUI framework built around visual polish and motion: a bold, playful design language, implicit spring animations, soft layered shadows, crisp system text and GPU-accelerated rendering out of the box.
 
-> **Status: 0.1.0 preview for macOS.** Publishing is disabled in this checkout. Use a local path dependency to build an app with rugkit. See [PLAN.md](PLAN.md) for scope and performance results.
+> **Status: 0.1.0 preview for macOS and Windows.** Publishing is disabled in this checkout. Use a local path dependency to build an app with rugkit. See [PLAN.md](PLAN.md) for scope and performance results.
 
 ![Minty, the rugkit flagship personal finance app: sidebar navigation, animated Canvas spending and cashflow charts, virtualised transactions Table, budget forms and local JSON persistence](docs/screenshots/flagship_finance.png)
 
@@ -26,7 +26,7 @@ rugkit is a Rust GUI framework built around visual polish and motion: a bold, pl
 
 ## Quick start
 
-With macOS and Rust 1.98 or newer, open a terminal in the directory containing your `rugs/` checkout and create a sibling project.
+With macOS or Windows and Rust 1.98 or newer, open a terminal in the directory containing your `rugs/` checkout and create a sibling project.
 
 ```bash
 cargo new rugkit-counter
@@ -65,9 +65,15 @@ Run the app from `rugkit-counter/`.
 cargo run --release
 ```
 
+## On Windows
+
+- Put `dxcompiler.dll` from Microsoft's [DirectX Shader Compiler](https://www.nuget.org/packages/Microsoft.Direct3D.DXC) (1.8.2502 or newer) beside your program. rugkit uses it when it's there. Without it, Windows' older compiler is used: windows open more slowly, and on PCs without a GPU the program can crash inside Windows' software renderer.
+- The window uses your program's icon if it's resource number 1.
+- There is no menu bar; the shortcuts of `WindowOptions::menu_bar` still work. `transparent_titlebar` gives the title bar the window's own colour on Windows 11.
+
 ## Run the examples
 
-From the rugkit checkout, run an example on macOS with Rust 1.98 or newer.
+From the rugkit checkout, run an example on macOS or Windows with Rust 1.98 or newer.
 
 ```bash
 cargo run --release --example pivon         # Flagship: Pivon on Bead (notch island, history, settings, Dark/Light/AMOLED)

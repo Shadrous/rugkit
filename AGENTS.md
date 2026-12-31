@@ -16,7 +16,7 @@ When an entire document is superseded, move it to `docs/archive/`, mark it with 
 
 ## Engineering rules
 
-- `rugkit` is the public facade. `rugkit-widgets` composes reactive, layout, render and shell. Only `rugkit-shell` contains macOS-specific code, behind `cfg` with a compiling fallback. `rugkit-cli` is standalone. Workspace dependencies, MSRV and dual license live in [Cargo.toml](Cargo.toml).
+- `rugkit` is the public facade. `rugkit-widgets` composes reactive, layout, render and shell. System-specific code lives in the `platform` modules of `rugkit-shell` and the font paths of `rugkit-render`, behind `cfg` with a compiling fallback. `rugkit-cli` is standalone. Workspace dependencies, MSRV and dual license live in [Cargo.toml](Cargo.toml).
 - Use plain Rust builders and rugkit-owned public types. Keep backend types internal and user-facing APIs macro-free. Public coordinates are logical pixels (`f64`), colors are non-premultiplied sRGB, and public items require rustdoc.
 - Build views once per identity. Reactive bindings wake the shell. Release tree borrows before writing signals and batch related writes. Springs preserve velocity on retarget and snap before first layout. Keep idle windows idle and measure changes to per-frame work with `FrameStats`.
 - Preserve spring motion, soft layered shadows, generous radii and crisp text. Keep input geometry aligned with painting and accessibility semantics available to both VoiceOver and the headless `Harness`.
@@ -35,4 +35,4 @@ M0_EXIT_AFTER=2 cargo run --release --example m0_pixels
 
 `RUGKIT_WINDOW_TESTS=1 cargo test -p rugkit-shell --test closing` also opens windows and quits them as the Dock does. Run it after changing how windows close.
 
-Build guide changes with `mdbook build book`. See [CI](.github/workflows/ci.yml) for the macOS and MSRV jobs.
+Build guide changes with `mdbook build book`. See [CI](.github/workflows/ci.yml) for the macOS, Windows and MSRV jobs. `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc` checks the Windows code from a Mac.

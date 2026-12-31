@@ -36,6 +36,15 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # The runners have no GPU, and their Windows' software renderer (WARP) crashes on
+      # vello's shaders as the system's own compiler builds them.
+      - name: Fetch Microsoft's shader compiler
+        shell: bash
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o dxc.zip https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/1.10.2611.19/microsoft.direct3d.dxc.1.10.2611.19.nupkg
+          echo "df55c8830e00dbda9b43331bc9fded0c48f9429f5ca1a5349d8b5aac4bb22a9d *dxc.zip" | sha256sum -c
+          unzip -qj dxc.zip build/native/bin/x64/dxcompiler.dll -d dxc
+          cygpath -w "$PWD/dxc" >> "$GITHUB_PATH"
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
       - name: Real windows

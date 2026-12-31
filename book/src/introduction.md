@@ -4,7 +4,7 @@
 
 rugkit is a Rust desktop GUI framework built around visual polish and motion: a bold, playful design language, implicit spring animations, soft layered shadows, crisp system text, and GPU-accelerated rendering out of the box.
 
-This checkout is the macOS 0.1.0 preview. Publishing is disabled in the workspace.
+This checkout is the 0.1.0 preview for macOS and Windows. Publishing is disabled in the workspace.
 
 ## Design Philosophy
 
@@ -15,7 +15,7 @@ This checkout is the macOS 0.1.0 preview. Publishing is disabled in the workspac
 
 ## Quick Start
 
-With macOS and Rust 1.98 or newer, open a terminal in the directory containing your `rugs/` checkout and create a sibling project.
+With macOS or Windows and Rust 1.98 or newer, open a terminal in the directory containing your `rugs/` checkout and create a sibling project.
 
 ```bash
 cargo new rugkit-counter

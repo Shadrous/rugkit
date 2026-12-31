@@ -14,7 +14,7 @@ Build **rugkit**, a public Rust GUI framework that Rust developers pick over egu
 - **Going public:** repo public from day one. Publish crates.io `0.1` when the flagship demo is polished on macOS, labelled "macOS only for now".
 
 ### Platform
-- **v1 targets macOS only.** The core avoids macOS-only APIs so Windows and Linux can follow.
+- **v1 targets macOS and Windows.** Windows was added on 2026-12-31 at the owner's request, for Spinwave. The core avoids system-specific APIs so Linux can follow.
 - **Build on proven crates.** rugkit's own work is the API, reactivity, widgets, styling, motion and polish.
 
 ### Architecture
@@ -73,7 +73,7 @@ Build **rugkit**, a public Rust GUI framework that Rust developers pick over egu
 **In (v1 / 0.1):** everything under Decisions.
 
 **Out of 0.1:**
-- Windows, Linux, web (WASM), iOS and Android
+- Linux, web (WASM), iOS and Android
 - Raw wgpu escape hatch for Canvas (planned after 0.1)
 - Glass, translucency and backdrop blur
 - Rich text editor

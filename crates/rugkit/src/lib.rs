@@ -33,7 +33,7 @@
 //! For full control over drawing, implement [`App`] and use the [`Painter`] directly via
 //! [`run`] or [`run_windows`].
 //!
-//! **Status: 0.1.0 (M0–M6 complete, macOS only for now).** See `PLAN.md` in the repository
+//! **Status: 0.1.0 (M0–M6 complete, macOS and Windows).** See `PLAN.md` in the repository
 //! for decisions, scope and roadmap.
 
 pub use rugkit_reactive::{
