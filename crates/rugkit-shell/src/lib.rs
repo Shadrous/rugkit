@@ -1500,7 +1500,10 @@ mod platform {
 mod platform {
     use rugkit_render::Color;
     use windows::UI::ViewManagement::{UIColorType, UISettings};
-    use winit::platform::windows::{Color as TitleColor, IconExtWindows, WindowExtWindows};
+    use winit::dpi::PhysicalSize;
+    use winit::platform::windows::{
+        Color as TitleColor, IconExtWindows, WindowAttributesExtWindows, WindowExtWindows,
+    };
     use winit::window::{Icon, Window, WindowAttributes};
 
     /// Settings › Accessibility › Visual effects › Animation effects.
@@ -1516,12 +1519,15 @@ mod platform {
         Some(Color::rgb8(accent.R, accent.G, accent.B))
     }
 
-    /// Gives the window the icon of the program, its resource number 1.
+    /// Gives the window and its taskbar button the icon of the program, its resource number 1.
     pub(crate) fn style_window(
         attrs: WindowAttributes,
         _: &crate::WindowOptions,
     ) -> WindowAttributes {
-        attrs.with_window_icon(Icon::from_resource(1, None).ok())
+        let icon = |side| Icon::from_resource(1, Some(PhysicalSize::new(side, side))).ok();
+        attrs
+            .with_window_icon(icon(32))
+            .with_taskbar_icon(icon(256))
     }
 
     /// Windows 11 only; Windows 10 keeps its own colour.
