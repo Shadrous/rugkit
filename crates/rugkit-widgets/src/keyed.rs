@@ -189,7 +189,7 @@ mod tests {
     use std::rc::Rc;
 
     use rugkit_reactive::on_cleanup;
-    use rugkit_shell::{A11yAction, InputEvent, Key, Modifiers, PointerButton, Role};
+    use rugkit_shell::{A11yAction, InputEvent, Key, PointerButton, Role};
 
     use super::*;
     use crate::{Harness, button, column, row, text, text_input};
@@ -219,18 +219,12 @@ mod tests {
         app.a11y_action(A11yAction::Focus(beta));
         app.press_key_with(
             Key::Character("a".into()),
-            Modifiers {
-                meta: true,
-                ..Modifiers::default()
-            },
+            rugkit_shell::Shortcut::cmd("a").modifiers,
         );
         app.type_text("Draft");
         app.press_key_with(
             Key::Character("a".into()),
-            Modifiers {
-                meta: true,
-                ..Modifiers::default()
-            },
+            rugkit_shell::Shortcut::cmd("a").modifiers,
         );
 
         tasks.set(vec![(2, "Renamed"), (3, "Gamma"), (1, "Alpha")]);
