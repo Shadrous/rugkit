@@ -33,6 +33,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 accesskit = "0.25"
 accesskit_winit = "0.34"
 muda = "0.22"
+# The version accesskit and fontique already use on Windows.
+windows = { version = "0.62", default-features = false, features = ["std", "UI_ViewManagement"] }
 arboard = { version = "3.7", default-features = false }
 subsecond = "0.8.0-alpha.3"
 clap = { version = "4.6", features = ["derive"] }

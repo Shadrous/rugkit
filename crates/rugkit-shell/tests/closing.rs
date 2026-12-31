@@ -1,12 +1,13 @@
-//! `App::closing` in a real window, closed by the app and quit from outside as the Dock does.
+//! `App::closing` in a real window, closed by the app and quit from outside as the Dock
+//! or the taskbar does.
 //!
 //! It opens windows, so it only runs when asked:
 //! `RUGKIT_WINDOW_TESTS=1 cargo test -p rugkit-shell --test closing`.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn main() {}
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn main() {
     if let Ok(how) = std::env::var("RUGKIT_CLOSING_CHILD") {
         window::open(how == "command");
@@ -21,12 +22,11 @@ fn main() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod window {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
-    use objc2_app_kit::NSRunningApplication;
     use rugkit_render::{Color, Painter, Size};
     use rugkit_shell::{App, FrameInfo, WindowCommand, WindowOptions};
 
@@ -83,17 +83,34 @@ mod window {
             .stdout(Stdio::piped())
             .spawn()
             .expect("start");
-        let pid = child.id().cast_signed();
+        let pid = child.id();
         let out = BufReader::new(child.stdout.take().expect("stdout"));
         let mut said = Vec::new();
         for line in out.lines() {
             said.push(line.expect("line"));
             if how == "quit" && said.len() == 1 {
-                let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
-                assert!(app.expect("running").terminate());
+                quit(pid);
             }
         }
         assert!(child.wait().expect("exit").success());
         said
+    }
+
+    #[cfg(target_os = "macos")]
+    fn quit(pid: u32) {
+        use objc2_app_kit::NSRunningApplication;
+        let pid = pid.cast_signed();
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+        assert!(app.expect("running").terminate());
+    }
+
+    /// Without `/F`, taskkill asks the window to close.
+    #[cfg(windows)]
+    fn quit(pid: u32) {
+        let asked = Command::new("taskkill")
+            .args(["/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .status();
+        assert!(asked.expect("taskkill").success());
     }
 }

@@ -1,4 +1,6 @@
 //! Native menu bars and context menus, backed by `muda` internally.
+//!
+//! Only macOS shows the menu bar. Elsewhere its items answer to their shortcuts.
 
 use crate::input::Modifiers;
 
@@ -32,6 +34,24 @@ impl Shortcut {
             modifiers,
             key: key.into(),
         }
+    }
+
+    /// Whether pressing `key` with `modifiers` is this shortcut.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    fn matches(&self, key: &str, modifiers: Modifiers) -> bool {
+        // "+" shares a key with "=", and many layouts need Shift to type a symbol.
+        let plus = |k: &str| k == "+" || k == "=";
+        let letter = self.key.chars().all(char::is_alphanumeric);
+        let wanted = Modifiers {
+            shift: if letter {
+                self.modifiers.shift
+            } else {
+                modifiers.shift
+            },
+            ..self.modifiers
+        };
+        wanted == modifiers
+            && (self.key.eq_ignore_ascii_case(key) || (plus(&self.key) && plus(key)))
     }
 }
 
@@ -198,19 +218,40 @@ impl MenuBar {
     }
 }
 
+impl MenuBar {
+    /// The enabled item whose shortcut is `key` with `modifiers`, for systems without a menu
+    /// bar to handle it.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) fn item_for(&self, key: &str, modifiers: Modifiers) -> Option<&str> {
+        fn find<'a>(menu: &'a Submenu, key: &str, modifiers: Modifiers) -> Option<&'a str> {
+            menu.entries.iter().find_map(|entry| match entry {
+                MenuEntry::Item(item) if item.enabled => item
+                    .shortcut
+                    .as_ref()
+                    .is_some_and(|s| s.matches(key, modifiers))
+                    .then_some(item.id.as_str()),
+                MenuEntry::Submenu(nested) => find(nested, key, modifiers),
+                _ => None,
+            })
+        }
+        self.menus.iter().find_map(|m| find(m, key, modifiers))
+    }
+}
+
 // ---- muda conversion (crate-private) ----------------------------------------------------
 
+#[cfg(target_os = "macos")]
 pub(crate) fn install_menu_bar(bar: &MenuBar) -> Option<muda::Menu> {
     let menu = muda::Menu::new();
     for sub in &bar.menus {
         let built = build_submenu(sub);
         let _ = menu.append(&built);
     }
-    #[cfg(target_os = "macos")]
     menu.init_for_nsapp();
     Some(menu)
 }
 
+#[cfg(target_os = "macos")]
 fn build_submenu(sub: &Submenu) -> muda::Submenu {
     let out = muda::Submenu::new(&sub.title, true);
     for entry in &sub.entries {
@@ -248,6 +289,7 @@ fn build_submenu(sub: &Submenu) -> muda::Submenu {
     out
 }
 
+#[cfg(target_os = "macos")]
 fn to_accelerator(s: &Shortcut) -> Option<muda::accelerator::Accelerator> {
     use muda::accelerator::{Accelerator, Code, Modifiers as M};
     let mut mods = M::empty();
@@ -305,4 +347,33 @@ fn to_accelerator(s: &Shortcut) -> Option<muda::accelerator::Accelerator> {
         _ => return None,
     };
     Some(Accelerator::new(mods, code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn items_answer_to_their_shortcuts() {
+        let cmd = Shortcut::cmd("").modifiers;
+        let shift = Modifiers { shift: true, ..cmd };
+        let bar = MenuBar::new().submenu(
+            Submenu::new("Play")
+                .item(
+                    MenuItem::new("off", "Off")
+                        .shortcut(Shortcut::cmd("p"))
+                        .enabled(false),
+                )
+                .item(MenuItem::new("play", "Play").shortcut(Shortcut::cmd("p")))
+                .submenu(
+                    Submenu::new("More")
+                        .item(MenuItem::new("bigger", "Bigger").shortcut(Shortcut::cmd("+"))),
+                ),
+        );
+        assert_eq!(bar.item_for("p", cmd), Some("play"));
+        assert_eq!(bar.item_for("P", shift), None);
+        assert_eq!(bar.item_for("p", Modifiers::default()), None);
+        assert_eq!(bar.item_for("=", cmd), Some("bigger"));
+        assert_eq!(bar.item_for("+", shift), Some("bigger"));
+    }
 }

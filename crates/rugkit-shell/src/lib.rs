@@ -196,9 +196,11 @@ pub struct WindowOptions {
     /// Uses non-blocking hardware GPU timestamp queries when the adapter supports them, falling
     /// back to waiting for GPU completion otherwise.
     pub measure_gpu: bool,
-    /// Extend content under a transparent titlebar with inset traffic lights (macOS).
+    /// Make the title bar part of the window: on macOS the content runs under it, with inset
+    /// traffic lights; on Windows 11 it takes the colour the window is cleared to.
     pub transparent_titlebar: bool,
-    /// Optional native application menu bar.
+    /// Optional native application menu bar. Only macOS shows it; elsewhere the shortcuts of
+    /// its items work in every window.
     pub menu_bar: Option<MenuBar>,
 }
 
@@ -267,6 +269,7 @@ impl std::error::Error for Error {}
 enum UserEvent {
     Wake,
     AccessKit(accesskit_winit::Event),
+    #[cfg(target_os = "macos")]
     Menu(String),
 }
 
@@ -293,10 +296,13 @@ pub fn run_windows(windows: Vec<WindowSpec>) -> Result<(), Error> {
         .map_err(|e| Error(format!("event loop: {e}")))?;
     let proxy = event_loop.create_proxy();
 
-    let menu_proxy = proxy.clone();
-    muda::MenuEvent::set_event_handler(Some(Arc::new(move |event: muda::MenuEvent| {
-        let _ = menu_proxy.send_event(UserEvent::Menu(event.id.0));
-    })));
+    #[cfg(target_os = "macos")]
+    {
+        let menu_proxy = proxy.clone();
+        muda::MenuEvent::set_event_handler(Some(Arc::new(move |event: muda::MenuEvent| {
+            let _ = menu_proxy.send_event(UserEvent::Menu(event.id.0));
+        })));
+    }
 
     let initial_appearance = Appearance::new(ColorScheme::Light, platform::accent_color());
 
@@ -306,7 +312,10 @@ pub fn run_windows(windows: Vec<WindowSpec>) -> Result<(), Error> {
         focused_window: None,
         proxy,
         gpu: GpuContext::new(),
+        #[cfg(target_os = "macos")]
         _menu: None,
+        #[cfg(not(target_os = "macos"))]
+        menu: None,
         error: None,
         reduce_motion: platform::reduce_motion(),
         appearance: initial_appearance,
@@ -361,8 +370,11 @@ impl GpuSurface {
     /// Call this once the last frame has been on screen for a while, not right after
     /// presenting: Core Animation counts a frame whose surface changes before it is shown as
     /// dropped.
+    ///
+    /// Only Core Animation adds and frees drawables like that. Elsewhere changing the limit
+    /// rebuilds the whole swapchain, so the window keeps the one it has.
     fn release_extra_drawable(&mut self, device: &wgpu::Device) {
-        if !self.may_hold_extra_drawable() {
+        if !cfg!(target_os = "macos") || !self.may_hold_extra_drawable() {
             return;
         }
         self.config.desired_maximum_frame_latency = RESTING_FRAME_LATENCY;
@@ -662,6 +674,8 @@ struct WindowState {
     occluded: bool,
     /// When to try again after the system had no drawable ready for a frame.
     frame_retry_at: Option<Instant>,
+    /// The colour the title bar was last given, where it follows the window's.
+    titlebar: Option<Color>,
 }
 
 /// How long a window stays idle before the GPU memory it only needs while drawing (the
@@ -722,7 +736,11 @@ struct Shell {
     focused_window: Option<WindowId>,
     proxy: EventLoopProxy<UserEvent>,
     gpu: GpuContext,
+    #[cfg(target_os = "macos")]
     _menu: Option<muda::Menu>,
+    /// The first menu bar a window asked for; its shortcuts work in all of them.
+    #[cfg(not(target_os = "macos"))]
+    menu: Option<MenuBar>,
     error: Option<Error>,
     reduce_motion: bool,
     appearance: Appearance,
@@ -739,7 +757,7 @@ impl Shell {
             proxy: self.proxy.clone(),
         });
 
-        let mut attrs = Window::default_attributes()
+        let attrs = Window::default_attributes()
             .with_title(spec.options.title.clone())
             .with_inner_size(LogicalSize::new(
                 spec.options.size.width,
@@ -748,14 +766,7 @@ impl Shell {
             // AccessKit requires attaching its adapter before the window becomes visible.
             .with_visible(false);
 
-        #[cfg(target_os = "macos")]
-        if spec.options.transparent_titlebar {
-            use winit::platform::macos::WindowAttributesExtMacOS;
-            attrs = attrs
-                .with_titlebar_transparent(true)
-                .with_fullsize_content_view(true)
-                .with_title_hidden(true);
-        }
+        let attrs = platform::style_window(attrs, &spec.options);
 
         let window = Arc::new(
             event_loop
@@ -779,6 +790,11 @@ impl Shell {
         spec.app
             .event(&InputEvent::AppearanceChanged(self.appearance));
 
+        #[cfg(not(target_os = "macos"))]
+        if self.menu.is_none() {
+            self.menu = spec.options.menu_bar.clone();
+        }
+        #[cfg(target_os = "macos")]
         if self._menu.is_none()
             && let Some(bar) = &spec.options.menu_bar
         {
@@ -822,6 +838,7 @@ impl Shell {
                 sparse_burst: false,
                 occluded: false,
                 frame_retry_at: None,
+                titlebar: None,
             },
         );
         if self.focused_window.is_none() {
@@ -971,6 +988,11 @@ impl Shell {
 
         let mut painter = win.canvas.begin_frame(scale);
         win.app.draw(&mut painter, &info);
+        let background = win.canvas.clear_color().unwrap_or(win.options.background);
+        if win.options.transparent_titlebar && win.titlebar != Some(background) {
+            platform::color_titlebar(&win.window, background);
+            win.titlebar = Some(background);
+        }
 
         let handle = &self.gpu.devices[win.surface.dev_id];
         let mut completed_gpu = Vec::new();
@@ -1130,6 +1152,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
             UserEvent::Menu(menu_id) => {
                 if let Some(id) = self.focused_window {
                     self.dispatch(event_loop, id, InputEvent::MenuAction(menu_id));
@@ -1258,6 +1281,14 @@ impl ApplicationHandler<UserEvent> for Shell {
                     .windows
                     .get(&id)
                     .map_or(Modifiers::default(), |w| w.modifiers);
+                #[cfg(not(target_os = "macos"))]
+                if let (ElementState::Pressed, WinitKey::Character(key), Some(menu)) =
+                    (event.state, &event.logical_key, &self.menu)
+                    && let Some(item) = menu.item_for(key, modifiers).map(str::to_owned)
+                {
+                    self.dispatch(event_loop, id, InputEvent::MenuAction(item));
+                    return;
+                }
                 if let Some(ev) = convert_key_event(&event, modifiers) {
                     self.dispatch(event_loop, id, ev);
                 }
@@ -1423,23 +1454,21 @@ impl Clock {
     }
 }
 
+/// What each system does its own way.
+#[cfg(target_os = "macos")]
 mod platform {
+    use objc2_app_kit::{NSColor, NSColorSpace, NSWorkspace};
     use rugkit_render::Color;
+    use winit::platform::macos::WindowAttributesExtMacOS;
+    use winit::window::{Window, WindowAttributes};
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn reduce_motion() -> bool {
-        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+        NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn reduce_motion() -> bool {
-        false
-    }
-
-    #[cfg(target_os = "macos")]
     pub(crate) fn accent_color() -> Option<Color> {
-        let accent = objc2_app_kit::NSColor::controlAccentColor();
-        let srgb = objc2_app_kit::NSColorSpace::sRGBColorSpace();
+        let accent = NSColor::controlAccentColor();
+        let srgb = NSColorSpace::sRGBColorSpace();
         let converted = accent.colorUsingColorSpace(&srgb)?;
         Some(Color::rgba(
             converted.redComponent() as f32,
@@ -1449,8 +1478,86 @@ mod platform {
         ))
     }
 
-    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn style_window(
+        attrs: WindowAttributes,
+        options: &crate::WindowOptions,
+    ) -> WindowAttributes {
+        if !options.transparent_titlebar {
+            return attrs;
+        }
+        attrs
+            .with_titlebar_transparent(true)
+            .with_fullsize_content_view(true)
+            .with_title_hidden(true)
+    }
+
+    /// The content already shows through it.
+    pub(crate) fn color_titlebar(_: &Window, _: Color) {}
+}
+
+/// What each system does its own way.
+#[cfg(windows)]
+mod platform {
+    use rugkit_render::Color;
+    use windows::UI::ViewManagement::{UIColorType, UISettings};
+    use winit::platform::windows::{Color as TitleColor, IconExtWindows, WindowExtWindows};
+    use winit::window::{Icon, Window, WindowAttributes};
+
+    /// Settings › Accessibility › Visual effects › Animation effects.
+    pub(crate) fn reduce_motion() -> bool {
+        let animate = UISettings::new().and_then(|settings| settings.AnimationsEnabled());
+        !animate.unwrap_or(true)
+    }
+
+    pub(crate) fn accent_color() -> Option<Color> {
+        let accent = UISettings::new()
+            .and_then(|settings| settings.GetColorValue(UIColorType::Accent))
+            .ok()?;
+        Some(Color::rgb8(accent.R, accent.G, accent.B))
+    }
+
+    /// Gives the window the icon of the program, its resource number 1.
+    pub(crate) fn style_window(
+        attrs: WindowAttributes,
+        _: &crate::WindowOptions,
+    ) -> WindowAttributes {
+        attrs.with_window_icon(Icon::from_resource(1, None).ok())
+    }
+
+    /// Windows 11 only; Windows 10 keeps its own colour.
+    pub(crate) fn color_titlebar(window: &Window, background: Color) {
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let light = 0.299 * background.r + 0.587 * background.g + 0.114 * background.b;
+        let ink = if light > 0.5 { 0 } else { 255 };
+        window.set_title_background_color(Some(TitleColor::from_rgb(
+            byte(background.r),
+            byte(background.g),
+            byte(background.b),
+        )));
+        window.set_title_text_color(TitleColor::from_rgb(ink, ink, ink));
+    }
+}
+
+/// What each system does its own way.
+#[cfg(not(any(target_os = "macos", windows)))]
+mod platform {
+    use rugkit_render::Color;
+    use winit::window::{Window, WindowAttributes};
+
+    pub(crate) fn reduce_motion() -> bool {
+        false
+    }
+
     pub(crate) fn accent_color() -> Option<Color> {
         None
     }
+
+    pub(crate) fn style_window(
+        attrs: WindowAttributes,
+        _: &crate::WindowOptions,
+    ) -> WindowAttributes {
+        attrs
+    }
+
+    pub(crate) fn color_titlebar(_: &Window, _: Color) {}
 }

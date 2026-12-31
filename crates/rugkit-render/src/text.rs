@@ -644,11 +644,15 @@ const ROUNDED_FONT_PATH: Option<&str> = Some("/System/Library/Fonts/SFNSRounded.
 const UI_FONT_PATH: Option<&str> = Some("/System/Library/Fonts/SFNS.ttf");
 #[cfg(target_os = "macos")]
 const MONO_FONT_PATH: Option<&str> = Some("/System/Library/Fonts/SFNSMono.ttf");
+#[cfg(windows)]
+const UI_FONT_PATH: Option<&str> = Some(r"C:\Windows\Fonts\SegUIVar.ttf");
+#[cfg(windows)]
+const MONO_FONT_PATH: Option<&str> = Some(r"C:\Windows\Fonts\CascadiaMono.ttf");
 #[cfg(not(target_os = "macos"))]
 const ROUNDED_FONT_PATH: Option<&str> = None;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 const UI_FONT_PATH: Option<&str> = None;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 const MONO_FONT_PATH: Option<&str> = None;
 
 /// Maps a font file that ships with the OS and registers it under a stable family name.

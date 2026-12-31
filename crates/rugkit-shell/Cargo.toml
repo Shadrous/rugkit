@@ -16,11 +16,14 @@ pollster.workspace = true
 log.workspace = true
 accesskit.workspace = true
 accesskit_winit.workspace = true
-muda.workspace = true
 arboard.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit.workspace = true
+muda.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-app-kit = { workspace = true, features = ["NSRunningApplication", "libc"] }
